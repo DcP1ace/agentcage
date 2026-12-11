@@ -90,16 +90,40 @@ agentcage run --dry-run --show-diff --shell -- "echo hello > demo.txt"
 
 # Allow outbound network + pass ONLY one allowlisted API key (all other .env secrets stay cloaked)
 agentcage run --allow-net --pass-env ANTHROPIC_API_KEY -- claude -p "fix tests"
+
+# Restrict writes to src/ and tests/ only (edits elsewhere are blocked)
+agentcage run --allow-write "src/**" --allow-write "tests/**" -- python3 refactor.py
 ```
+
+At the approval prompt (`[y]es / [N]o / [d]iff / [s]elect`), press `s` to cherry-pick changes file by file.
 
 Commands after `--` preserve their argument boundaries. Pass `--shell` for a single shell expression that uses redirects, pipes, or command chaining. `--pass-env VAR` reads from the host environment (falling back to `.env`), injects `-e VAR` without putting the value in argv, and still redacts the value if printed to stdout/stderr.
 
-### 4. Instant rollback (`undo`), audit trail (`history`) & cleanup (`prune`)
+### 4. Project defaults (`.agentcage.toml`) & `pre-commit`
 
-Once you approve changes, `agentcage` checks for workspace conflicts, automatically writes `.agentcage/.gitignore` (`*`), and records a recoverable snapshot in `.agentcage/snapshots/` before writing files. Use `undo` to restore the snapshot even when writeback is interrupted. Undo checks for newer edits before restoring files.
+Save per-repo defaults (image, `pass_env`, `allow_write`, `extra_exclude`, timeout) so daily runs stay 1 command:
+
+```bash
+agentcage init
+```
+
+Or wire `agentcage audit --strict` into `.pre-commit-config.yaml`:
+
+```yaml
+repos:
+  - repo: https://github.com/DcP1ace/agentcage
+    rev: v0.3.0
+    hooks:
+      - id: agentcage-audit
+```
+
+### 5. Inspect (`show`), rollback (`undo`), audit trail (`history`) & cleanup (`prune`)
+
+Once you approve changes, `agentcage` checks for workspace conflicts, automatically writes `.agentcage/.gitignore` (`*`), and records a recoverable snapshot in `.agentcage/snapshots/` before writing files. Use `show` to inspect any snapshot's diff and `undo` to restore it even when writeback is interrupted. Undo checks for newer edits before restoring files.
 
 ```bash
 agentcage history
+agentcage show
 agentcage undo
 agentcage prune --keep 10
 ```
@@ -165,11 +189,13 @@ What `agentcage` is **not**:
 
 | Command | Description |
 | :--- | :--- |
-| `agentcage run [opts] -- <cmd>` | Run `<cmd>` inside an ephemeral cloaked Docker cage with live streaming redaction & diff approval (supports `--pass-env VAR`, `--allow-net`, `--shell`, `--dry-run`) |
+| `agentcage run [opts] -- <cmd>` | Run `<cmd>` inside an ephemeral cloaked Docker cage with live streaming redaction, `--pass-env`, `--allow-write`, and `[y/N/d/s]` diff approval |
+| `agentcage init` | Create a `.agentcage.toml` project config file (`image`, `pass_env`, `allow_write`, `extra_exclude`) |
+| `agentcage show [snapshot_id]` | Inspect files and unified diff of the latest (or specified) snapshot |
 | `agentcage undo [snapshot_id]` | Roll back the latest (or specified) applied snapshot |
 | `agentcage history` | Show applied runs, file change counts, and snapshot IDs |
 | `agentcage prune [--keep N \| --all]` | Clean up undone and older snapshots (always preserves pending recovery snapshots) |
-| `agentcage audit [dir]` | Scan for exposed `.env` files, keys, and hardcoded tokens (supports `--strict` and `--fail-under N` for CI) |
+| `agentcage audit [dir]` | Scan for exposed `.env` files, keys, and hardcoded tokens (supports `--strict`, `--fail-under N`, and `pre-commit`) |
 | `agentcage doctor` | Verify Docker engine connectivity and default sandbox image |
 
 ---

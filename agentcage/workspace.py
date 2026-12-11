@@ -17,6 +17,7 @@ import difflib
 import hashlib
 import json
 import os
+import re
 import shutil
 import stat
 import tempfile
@@ -59,6 +60,7 @@ class WorkspaceDiff:
     deleted: list[FileChange] = field(default_factory=list)
     blocked_symlinks: list[str] = field(default_factory=list)
     blocked_secret_writes: list[str] = field(default_factory=list)
+    blocked_scope_writes: list[str] = field(default_factory=list)
 
     @property
     def all_changes(self) -> list[FileChange]:
@@ -67,6 +69,70 @@ class WorkspaceDiff:
     @property
     def is_empty(self) -> bool:
         return not (self.added or self.modified or self.deleted)
+
+
+def filter_workspace_diff(diff: WorkspaceDiff, selected_paths: set[str]) -> WorkspaceDiff:
+    """Return a copy of `diff` keeping only file changes in `selected_paths`."""
+    return WorkspaceDiff(
+        added=[c for c in diff.added if c.rel_path in selected_paths],
+        modified=[c for c in diff.modified if c.rel_path in selected_paths],
+        deleted=[c for c in diff.deleted if c.rel_path in selected_paths],
+        blocked_symlinks=list(diff.blocked_symlinks),
+        blocked_secret_writes=list(diff.blocked_secret_writes),
+        blocked_scope_writes=list(diff.blocked_scope_writes),
+    )
+
+
+def _normalize_scope_pattern(pattern: str) -> str:
+    pat = pattern.strip().replace("\\", "/")
+    while pat.startswith("./"):
+        pat = pat[2:]
+    return pat.lstrip("/")
+
+
+def _glob_to_regex(pat: str) -> re.Pattern[str]:
+    parts: list[str] = ["^"]
+    i = 0
+    n = len(pat)
+    while i < n:
+        if pat[i:i + 3] == "**/":
+            parts.append("(?:.+/)?")
+            i += 3
+        elif pat[i:i + 2] == "**":
+            parts.append(".*")
+            i += 2
+        elif pat[i] == "*":
+            parts.append("[^/]*")
+            i += 1
+        elif pat[i] == "?":
+            parts.append("[^/]")
+            i += 1
+        else:
+            parts.append(re.escape(pat[i]))
+            i += 1
+    parts.append("$")
+    return re.compile("".join(parts))
+
+
+def matches_allow_write(rel_posix: str, patterns: Sequence[str]) -> bool:
+    """Return True if `rel_posix` matches any `--allow-write` path or glob pattern."""
+    if not patterns:
+        return True
+    for raw in patterns:
+        pat = _normalize_scope_pattern(raw)
+        if not pat:
+            continue
+        if pat.endswith("/"):
+            if rel_posix.startswith(pat):
+                return True
+            continue
+        if not any(ch in pat for ch in ("*", "?", "[")):
+            if rel_posix == pat or rel_posix.startswith(pat + "/"):
+                return True
+            continue
+        if _glob_to_regex(pat).match(rel_posix):
+            return True
+    return False
 
 
 def _sha256_file(path: Path) -> str:
@@ -125,12 +191,12 @@ def _safe_path(base: Path, rel_posix: str) -> Path:
     return target
 
 
-def _protected_path(rel_posix: str) -> bool:
+def _protected_path(rel_posix: str, extra_exclude: Sequence[str] | None = None) -> bool:
     parts = rel_posix.split("/")
     return (
         any(part.lower() in IGNORED_DIRS for part in parts)
         or is_env_secret_file(parts[-1])
-        or is_excluded_secret_file(rel_posix)
+        or is_excluded_secret_file(rel_posix, extra_globs=extra_exclude)
     )
 
 
@@ -158,6 +224,7 @@ def stage_workspace(
     host_root: Path,
     cloak_secrets: bool = True,
     max_file_bytes: int = MAX_FILE_BYTES_DEFAULT,
+    extra_exclude: Sequence[str] | None = None,
 ) -> tuple[Path, CloakReport, dict[str, str]]:
     """
     Create an isolated shadow copy of `host_root` in a temporary directory.
@@ -169,7 +236,9 @@ def stage_workspace(
     host_root = host_root.resolve()
     shadow_dir = Path(tempfile.mkdtemp(prefix="agentcage_work_")).resolve()
     try:
-        report, baseline_hashes = _stage_files(host_root, shadow_dir, cloak_secrets, max_file_bytes)
+        report, baseline_hashes = _stage_files(
+            host_root, shadow_dir, cloak_secrets, max_file_bytes, extra_exclude=extra_exclude
+        )
     except BaseException:
         shutil.rmtree(shadow_dir, ignore_errors=True)
         raise
@@ -177,7 +246,11 @@ def stage_workspace(
 
 
 def _stage_files(
-    host_root: Path, shadow_dir: Path, cloak_secrets: bool, max_file_bytes: int,
+    host_root: Path,
+    shadow_dir: Path,
+    cloak_secrets: bool,
+    max_file_bytes: int,
+    extra_exclude: Sequence[str] | None = None,
 ) -> tuple[CloakReport, dict[str, str]]:
     report = CloakReport()
     baseline_hashes: dict[str, str] = {}
@@ -204,7 +277,7 @@ def _stage_files(
                 continue
             rel_posix = src.relative_to(host_root).as_posix()
 
-            if cloak_secrets and is_excluded_secret_file(rel_posix):
+            if cloak_secrets and is_excluded_secret_file(rel_posix, extra_globs=extra_exclude):
                 report.excluded_secret_files.append(rel_posix)
                 continue
 
@@ -266,15 +339,19 @@ def compute_workspace_diff(
     shadow_dir: Path,
     cloak_report: CloakReport,
     baseline_hashes: dict[str, str],
+    allow_write: Sequence[str] | None = None,
+    extra_exclude: Sequence[str] | None = None,
 ) -> WorkspaceDiff:
     """
     Compare post-run `shadow_dir` against `baseline_hashes` captured before running.
     - Blocks any symlinks created inside the cage.
     - Blocks any modifications to cloaked/protected secret files.
+    - Blocks changes outside `allow_write` when write-scope patterns are configured.
     """
     host_root = host_root.resolve()
     shadow_dir = shadow_dir.resolve()
     protected = cloak_report.protected_rel_paths
+    scope_patterns = list(allow_write or [])
     result = WorkspaceDiff()
     seen_shadow: set[str] = set()
     shadow_dirs: set[str] = set()
@@ -311,7 +388,7 @@ def compute_workspace_diff(
             if not stat.S_ISREG(info.st_mode):
                 raise ValueError(f"Expected a regular file in shadow workspace: {rel_posix}")
 
-            if rel_posix in protected or _protected_path(rel_posix):
+            if rel_posix in protected or _protected_path(rel_posix, extra_exclude=extra_exclude):
                 # If agent tried to create a brand-new secret file or touch a cloaked one, keep host untouched
                 if rel_posix not in protected:
                     result.blocked_secret_writes.append(rel_posix)
@@ -321,11 +398,17 @@ def compute_workspace_diff(
             shadow_hash = _sha256_file(spath)
 
             if rel_posix not in baseline_hashes:
+                if scope_patterns and not matches_allow_write(rel_posix, scope_patterns):
+                    result.blocked_scope_writes.append(rel_posix)
+                    continue
                 host_file = _workspace_file(host_root, rel_posix)
                 _expect_hash(host_file, None)
                 diff_lines, is_bin = _make_unified_diff(rel_posix, None, spath)
                 result.added.append(FileChange(rel_posix, "added", diff_lines, is_bin, after_hash=shadow_hash))
             elif shadow_hash != baseline_hashes[rel_posix]:
+                if scope_patterns and not matches_allow_write(rel_posix, scope_patterns):
+                    result.blocked_scope_writes.append(rel_posix)
+                    continue
                 host_file = _workspace_file(host_root, rel_posix)
                 before_hash = baseline_hashes[rel_posix]
                 _expect_hash(host_file, before_hash)
@@ -343,6 +426,9 @@ def compute_workspace_diff(
                 continue
             if rel_posix in shadow_dirs:
                 raise ValueError(f"File changed to a directory in shadow workspace: {rel_posix}")
+            if scope_patterns and not matches_allow_write(rel_posix, scope_patterns):
+                result.blocked_scope_writes.append(rel_posix)
+                continue
             host_file = _workspace_file(host_root, rel_posix)
             before_hash = baseline_hashes[rel_posix]
             _expect_hash(host_file, before_hash)
@@ -775,3 +861,83 @@ def prune_snapshots(host_root: Path, keep: int = 10) -> dict:
             "skipped_pending": skipped_pending,
             "freed_bytes": freed_bytes,
         }
+
+
+def show_snapshot(host_root: Path, snapshot_id: str | None = None) -> dict:
+    """
+    Inspect a recorded snapshot (latest by default, or specific `snapshot_id`),
+    including per-file unified diffs when the snapshot is active/pending.
+    """
+    host_root = host_root.resolve()
+    history = load_history(host_root)
+    if not history:
+        raise ValueError("No agentcage snapshots found in this workspace.")
+
+    target_entry = None
+    if snapshot_id:
+        for entry in reversed(history):
+            if entry["id"] == snapshot_id:
+                target_entry = entry
+                break
+        if target_entry is None:
+            raise ValueError(f"Snapshot not found: {snapshot_id}")
+    else:
+        target_entry = history[-1]
+
+    snap_id = target_entry["id"]
+    is_undone = bool(target_entry.get("undone"))
+    status = "undone" if is_undone else target_entry.get("status", "applied")
+    snap_dir = _snapshot_path(host_root, snap_id)
+    backup_root = _safe_path(snap_dir, "backup")
+    after_hashes = target_entry.get("after_hashes") or {}
+
+    files_info: list[dict] = []
+    for kind in ("added", "modified", "deleted"):
+        for rel_path in target_entry.get(kind, []):
+            diff_lines: list[str] = []
+            is_binary = False
+            drifted = False
+
+            if not is_undone:
+                host_file = _workspace_file(host_root, rel_path)
+                host_exists = _lstat(host_file) is not None
+                if rel_path in after_hashes:
+                    drifted = _file_hash(host_file) != after_hashes[rel_path]
+
+                if kind == "added":
+                    diff_lines, is_binary = _make_unified_diff(rel_path, None, host_file if host_exists else None)
+                elif kind == "modified":
+                    backup_file = _workspace_file(backup_root, rel_path)
+                    b_exists = _lstat(backup_file) is not None
+                    diff_lines, is_binary = _make_unified_diff(
+                        rel_path,
+                        backup_file if b_exists else None,
+                        host_file if host_exists else None,
+                    )
+                else:  # deleted
+                    backup_file = _workspace_file(backup_root, rel_path)
+                    b_exists = _lstat(backup_file) is not None
+                    diff_lines, is_binary = _make_unified_diff(
+                        rel_path, backup_file if b_exists else None, None
+                    )
+
+            files_info.append(
+                {
+                    "rel_path": rel_path,
+                    "kind": kind,
+                    "is_binary": is_binary,
+                    "drifted": drifted,
+                    "diff_lines": diff_lines,
+                }
+            )
+
+    return {
+        "id": snap_id,
+        "timestamp": target_entry.get("timestamp", ""),
+        "status": status,
+        "command": target_entry.get("command", ""),
+        "added": list(target_entry.get("added", [])),
+        "modified": list(target_entry.get("modified", [])),
+        "deleted": list(target_entry.get("deleted", [])),
+        "files": files_info,
+    }

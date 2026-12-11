@@ -1,0 +1,7 @@
+- id: agentcage-audit
+  name: agentcage secret audit
+  description: Scan the repository for unignored .env files, private keys, and hardcoded secrets.
+  entry: agentcage audit --strict
+  language: python
+  pass_filenames: false
+  always_run: true

@@ -2,6 +2,15 @@
 
 All notable changes to `agentcage` (`agentcage-cli` on PyPI) are documented here.
 
+## [0.3.0] - 2026-12-11
+
+### Added
+- Interactive per-file approval `[s]elect` at the diff prompt (`[y]es / [N]o / [d]iff / [s]elect`), letting you cherry-pick individual file changes (`[y]es / [N]o / [d]iff / [a]ll / [q]uit`) while keeping snapshots and `undo` scoped to only the selected files.
+- `--allow-write GLOB` write-scope boundaries (repeatable, supporting directory prefixes and `**` globs) that block out-of-scope edits before writeback.
+- Project-level `.agentcage.toml` configuration + `agentcage init` (zero third-party deps via stdlib `tomllib` on Python 3.11+ and a strict stdlib fallback parser on Python 3.10), supporting `image`, `allow_net`, `memory`, `cpus`, `pids_limit`, `timeout`, `pass_env`, `allow_write`, and `extra_exclude` (also enforced in `agentcage audit`), plus `--offline` CLI override.
+- `agentcage show [snapshot_id]` to inspect recorded files, drift state, and unified diffs of any snapshot before rolling back.
+- `.pre-commit-hooks.yaml` exposing the `agentcage-audit` (`agentcage audit --strict`) hook for `.pre-commit-config.yaml`.
+
 ## [0.2.0] - 2026-12-11
 
 ### Added

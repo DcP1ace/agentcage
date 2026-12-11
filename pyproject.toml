@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agentcage"
-version = "0.1.0"
+version = "0.1.1"
 description = "Run any AI CLI or untrusted command in a 1-command Docker cage with automatic .env cloaking, diff approval, and instant undo."
 readme = "README.md"
 license = {text = "MIT"}

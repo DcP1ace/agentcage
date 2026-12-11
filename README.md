@@ -1,17 +1,17 @@
 # agentcage
 
 [![CI](https://github.com/DcP1ace/agentcage/actions/workflows/ci.yml/badge.svg)](https://github.com/DcP1ace/agentcage/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-black.svg)](LICENSE)
-[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](pyproject.toml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-black.svg)](https://github.com/DcP1ace/agentcage/blob/main/LICENSE)
+[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://github.com/DcP1ace/agentcage/blob/main/pyproject.toml)
 
 **Put any AI coding CLI or untrusted command in a 1-command Docker cage — automatic `.env` cloaking, human Diff approval, and instant `agentcage undo` rollback.**
 
 Zero external Python dependencies. Works consistently on **Windows, macOS, and Linux**.
 
-[中文文档 (README.zh-CN.md)](README.zh-CN.md)
+[中文文档 (README.zh-CN.md)](https://github.com/DcP1ace/agentcage/blob/main/README.zh-CN.md)
 
 <p align="center">
-  <img src="assets/demo.gif" alt="agentcage demo: .env cloaking, diff approval, and instant undo" width="820" />
+  <img src="https://raw.githubusercontent.com/DcP1ace/agentcage/main/assets/demo.gif" alt="agentcage demo: .env cloaking, diff approval, and instant undo" width="820" />
 </p>
 
 ---
@@ -50,9 +50,15 @@ AI agents and CLI tools increasingly run shell commands and edit local repositor
 ### Install (zero third-party dependencies)
 
 ```bash
-git clone https://github.com/DcP1ace/agentcage.git
-cd agentcage
-pip install -e .
+pip install agentcage-cli
+```
+
+> The PyPI distribution is `agentcage-cli`; the installed command is `agentcage`.
+
+Or install the latest `main` directly from GitHub:
+
+```bash
+pip install git+https://github.com/DcP1ace/agentcage.git
 ```
 
 ### 1. Check your environment
@@ -168,4 +174,4 @@ python -m unittest discover -s tests -v
 
 ## License
 
-MIT License — see [LICENSE](LICENSE).
+MIT License — see [LICENSE](https://github.com/DcP1ace/agentcage/blob/main/LICENSE).

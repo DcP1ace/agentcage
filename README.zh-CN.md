@@ -95,19 +95,23 @@ agentcage run --allow-net --pass-env ANTHROPIC_API_KEY -- claude -p "fix tests"
 agentcage run --allow-write "src/**" --allow-write "tests/**" -- python3 refactor.py
 ```
 
-审批提示 `[y]es / [N]o / [d]iff / [s]elect` 中输入 `s` 可逐文件挑选需要应用的改动。
+审批提示 `[y]es / [N]o / [d]iff / [s]elect` 中输入 `s` 可逐文件挑选需要应用的改动。选择过程中按 `q` 可取消整次写回。
 
-`--` 后的参数按原样传入容器。重定向、管道或组合命令使用 `--shell`，后面传入一条 shell 表达式。`--pass-env VAR` 优先读宿主机环境变量（其次读 `.env`），通过 `-e VAR` 注入且不将明文写入命令行参数，终端打印时仍自动脱敏。`--show-diff` 展示完整文本差异，二进制文件显示大小变化。
+`--` 后的参数按原样传入容器。重定向、管道或组合命令使用 `--shell`，后面传入一条 shell 表达式。`--pass-env VAR` 优先读宿主机环境变量，其次读 `.env` 的单行值。多行值请先导出到宿主机环境。密钥不进入 Docker 命令行，实时输出和审批预览会脱敏。`--yes` 仅在命令成功时自动写回。
 
 `.env` 的单行值和带引号的多行值会被替换为占位符。遇到无法解析的文件时，整个文件会从影子目录排除。
 
 ### 4. 项目配置（`.agentcage.toml`）与 `pre-commit`
 
-生成项目级默认配置（镜像、`pass_env`、`allow_write`、`extra_exclude`），日常运行无需反复敲参数：
+使用 `agentcage init` 生成项目配置。
 
 ```bash
 agentcage init
 ```
+
+写入范围和排除规则自动生效。审阅配置后，可加 `--trust-config` 采用其中的镜像、网络、环境变量和资源限制。容器内的改动不能写回 `.agentcage.toml`。
+
+严格审计使用 Git 实际生效的忽略规则。已被跟踪的凭证文件，以及无法核实忽略状态的凭证文件，都会计为未忽略。
 
 也可以直接接入 `.pre-commit-config.yaml`，每次提交前自动防密钥泄漏：
 

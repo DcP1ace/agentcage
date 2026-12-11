@@ -16,7 +16,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from agentcage import cli, config, workspace
+from agentcage import cli, config, docker_runner, workspace
 from agentcage.cloak import (
     audit_workspace,
     cloak_env_content,
@@ -29,7 +29,7 @@ from agentcage.config import (
     load_project_config,
     parse_toml_text,
 )
-from agentcage.docker_runner import inspect_docker, run_in_docker_cage
+from agentcage.docker_runner import RunResult, inspect_docker, run_in_docker_cage
 from agentcage.workspace import (
     apply_changes,
     compute_workspace_diff,
@@ -165,6 +165,21 @@ class TestShadowWorkspaceAndUndo(unittest.TestCase):
         self.assertEqual(len(report["inline_secret_leaks"]), 1)
         self.assertLess(report["score"], 50)
 
+    @unittest.skipUnless(shutil.which("git"), "Git is required to check ignore rules")
+    def test_audit_respects_tracked_paths_and_gitignore_exceptions(self):
+        subprocess.run(["git", "init", "-q"], cwd=self.host_dir, check=True, capture_output=True)
+        (self.host_dir / ".gitignore").write_text("*.key\n!keep.key\n", encoding="utf-8")
+        for name in ("ignored.key", "keep.key", "tracked.key"):
+            (self.host_dir / name).write_text("audit fixture", encoding="utf-8")
+        subprocess.run(
+            ["git", "add", "--force", "tracked.key"], cwd=self.host_dir, check=True, capture_output=True,
+        )
+        report = audit_workspace(self.host_dir)
+        self.assertIn("ignored.key", report["credential_files"])
+        self.assertNotIn("ignored.key", report["unignored_secret_files"])
+        self.assertIn("keep.key", report["unignored_secret_files"])
+        self.assertIn("tracked.key", report["unignored_secret_files"])
+
     def test_unparseable_env_files_are_omitted(self):
         (self.host_dir / ".env.invalid").write_text('TOKEN="unfinished\n', encoding="utf-8")
         (self.host_dir / ".env.encoding").write_bytes(bytes([0xFF]))
@@ -285,6 +300,66 @@ class TestShadowWorkspaceAndUndo(unittest.TestCase):
         self.assertNotIn("line-two-secret-token-5678", cleaned)
         self.assertGreaterEqual(hits, 1)
 
+    def test_terminal_keeps_untrusted_text_inert_and_scrubs_explicit_values(self):
+        secret = "fixture-one\nshort"
+        output, hits = redact_output("item: short", known_secrets=[secret])
+        self.assertEqual(output, "item: [REDACTED_BY_AGENTCAGE]")
+        self.assertEqual(hits, 1)
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            cli._print_file_patch("test\rname.txt", "added", ["+short\x00"], [secret])
+        self.assertIn(r"test\rname.txt", buf.getvalue())
+        self.assertIn(r"+[REDACTED_BY_AGENTCAGE]\x00", buf.getvalue())
+        self.assertNotIn("\r", buf.getvalue())
+
+    def test_project_config_requires_consent_for_execution_settings(self):
+        (self.host_dir / ".agentcage.toml").write_text(
+            'image = "python:3.11-slim"\nallow_net = true\npass_env = ["ACAGE_FIXTURE"]\n'
+            'cpus = "2"\nallow_write = ["src/**"]\nextra_exclude = ["keep.txt"]\n',
+            encoding="utf-8",
+        )
+        base_args = ["run", "--cwd", str(self.host_dir)]
+        happy = RunResult(True, 0, "", "", 1, "python:3.12-slim")
+        with (
+            patch.dict(os.environ, {"ACAGE_FIXTURE": "fixture"}),
+            patch.object(cli, "inspect_docker", return_value={"ok": True}),
+            patch.object(cli, "run_in_docker_cage", return_value=happy) as run,
+            redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()),
+        ):
+            self.assertEqual(cli.main([*base_args, "--", "python3", "-V"]), 0)
+            untrusted = run.call_args.kwargs
+            self.assertIsNone(untrusted["image"])
+            self.assertFalse(untrusted["allow_net"])
+            self.assertEqual(untrusted["pass_env"], {})
+            self.assertEqual(untrusted["cpus"], "1.5")
+            self.assertEqual(cli.main([*base_args, "--trust-config", "--offline", "--", "python3", "-V"]), 0)
+            trusted = run.call_args.kwargs
+            self.assertEqual(trusted["image"], "python:3.11-slim")
+            self.assertFalse(trusted["allow_net"])
+            self.assertEqual(trusted["pass_env"], {"ACAGE_FIXTURE": "fixture"})
+            self.assertEqual(trusted["cpus"], "2")
+
+    def test_failed_run_and_timeout_do_not_apply_changes_automatically(self):
+        for timed_out in (False, True):
+            with self.subTest(timed_out=timed_out):
+                exit_code = 124 if timed_out else 1
+
+                def fail(**arguments):
+                    (arguments["shadow_dir"] / "keep.txt").write_text("new\n", encoding="utf-8")
+                    return RunResult(False, exit_code, "", "", 1, "python:3.12-slim", timed_out=timed_out)
+
+                with (
+                    patch.object(cli, "inspect_docker", return_value={"ok": True}),
+                    patch.object(cli, "run_in_docker_cage", side_effect=fail),
+                    patch("builtins.input", side_effect=AssertionError("no approval for this run")),
+                    redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()),
+                ):
+                    mode = [] if timed_out else ["--yes"]
+                    code = cli.main(["run", "--cwd", str(self.host_dir), *mode, "--", "python3", "-V"])
+                self.assertEqual(code, exit_code)
+                self.assertEqual((self.host_dir / "keep.txt").read_text(encoding="utf-8"), "original\n")
+                self.assertEqual(load_history(self.host_dir), [])
+
     def test_audit_ignore_pragma_and_cli_strict_and_fail_under(self):
         clean_dir = Path(tempfile.mkdtemp(prefix="agentcage_audit_"))
         try:
@@ -393,6 +468,8 @@ class TestShadowWorkspaceAndUndo(unittest.TestCase):
             def __init__(self, cmd, **kwargs):
                 captured["cmd"] = list(cmd)
                 captured["env"] = dict(kwargs.get("env") or {})
+                captured["env_file"] = Path(cmd[cmd.index("--env-file") + 1])
+                captured["env_data"] = captured["env_file"].read_text(encoding="utf-8")
                 self.stdout = io.BytesIO(b"line1\nline2\n")
                 self.stderr = io.BytesIO(b"warn1\n")
                 self.stdin = None
@@ -415,11 +492,22 @@ class TestShadowWorkspaceAndUndo(unittest.TestCase):
         self.assertTrue(res.ok)
         self.assertEqual(out_lines, ["line1\n", "line2\n"])
         self.assertEqual(err_lines, ["warn1\n"])
-        # Secret VALUE must never appear in CLI argv, only `-e OPENAI_API_KEY`
+        # Fallback values go only into the short-lived container environment file.
         self.assertNotIn(fake_secret, " ".join(captured["cmd"]))
-        idx = captured["cmd"].index("OPENAI_API_KEY")
-        self.assertEqual(captured["cmd"][idx - 1], "-e")
-        self.assertEqual(captured["env"].get("OPENAI_API_KEY"), fake_secret)
+        self.assertEqual(captured["env"].get("OPENAI_API_KEY"), os.environ.get("OPENAI_API_KEY"))
+        self.assertEqual(captured["env_data"], f"OPENAI_API_KEY={fake_secret}\n")
+        self.assertFalse(captured["env_file"].exists())
+
+    def test_stream_limits_omit_oversized_lines_and_bound_capture(self):
+        pipe = io.BytesIO(b"a" * 48 + b"\nshort\nmore\n")
+        capture, live = [], []
+        with (
+            patch.object(docker_runner, "MAX_OUTPUT_LINE_BYTES", 16),
+            patch.object(docker_runner, "MAX_CAPTURE_CHARS", 8),
+        ):
+            docker_runner._pump_stream(pipe, capture, live.append)
+        self.assertEqual(live, ["[agentcage: oversized output line omitted]\n", "short\n", "more\n"])
+        self.assertEqual(capture, ["[agentcage: additional captured output omitted]\n"])
 
     def test_config_toml_parser_fallback_init_and_validation(self):
         sample_toml = """
@@ -483,6 +571,21 @@ extra_exclude = ["config/secrets.yaml", "*.p8"]
         self.assertIn("config/secrets.yaml", report.excluded_secret_files)
         self.assertFalse((self.shadow_dir / "config" / "secrets.yaml").exists())
 
+    def test_policy_and_explicit_exclusions_are_protected_without_cloaking(self):
+        (self.host_dir / ".agentcage.toml").write_text("allow_net = false\n", encoding="utf-8")
+        (self.host_dir / ".env.example").write_text("EXAMPLE=value\n", encoding="utf-8")
+        rules = [".env.example"]
+        self.shadow_dir, report, baseline = stage_workspace(
+            self.host_dir, cloak_secrets=False, extra_exclude=rules,
+        )
+        self.assertFalse((self.shadow_dir / ".agentcage.toml").exists())
+        self.assertFalse((self.shadow_dir / ".env.example").exists())
+        self.assertTrue((self.shadow_dir / ".env").is_file())
+        (self.shadow_dir / ".agentcage.toml").write_text("allow_net = false\n", encoding="utf-8")
+        diff = compute_workspace_diff(self.host_dir, self.shadow_dir, report, baseline, extra_exclude=rules)
+        self.assertTrue(diff.is_empty)
+        self.assertIn(".agentcage.toml", diff.blocked_secret_writes)
+
     def test_allow_write_scope_and_select_and_show_snapshot(self):
         # Glob matching checks
         self.assertTrue(matches_allow_write("src/app.py", ["src/**"]))
@@ -517,6 +620,8 @@ extra_exclude = ["config/secrets.yaml", "*.p8"]
             filtered = cli._select_changes_interactively(diff)
         self.assertEqual([c.rel_path for c in filtered.modified], ["src/a.py"])
         self.assertIn("+a = 2", buf.getvalue())
+        with patch("builtins.input", side_effect=["y", "q"]), redirect_stdout(io.StringIO()):
+            self.assertTrue(cli._select_changes_interactively(diff).is_empty)
 
         manifest = apply_changes(self.host_dir, self.shadow_dir, filtered, "select-test")
         self.assertEqual((self.host_dir / "src" / "a.py").read_text(encoding="utf-8"), "a = 2\n")
@@ -539,6 +644,9 @@ extra_exclude = ["config/secrets.yaml", "*.p8"]
 
 class TestLiveDockerCage(unittest.TestCase):
     def setUp(self):
+        encoding = patch.dict(os.environ, {"PYTHONIOENCODING": "utf-8"})
+        encoding.start()
+        self.addCleanup(encoding.stop)
         if os.environ.get("AGENTCAGE_SKIP_DOCKER_TESTS") == "1":
             self.skipTest("Skipped by AGENTCAGE_SKIP_DOCKER_TESTS=1")
         docker_info = inspect_docker()
@@ -650,6 +758,30 @@ class TestLiveDockerCage(unittest.TestCase):
             self.assertIn("leaked=[REDACTED_BY_AGENTCAGE]", proc.stdout)
             self.assertNotIn(allowed_val, proc.stdout)
             self.assertIn("redacted 1 secret occurrence(s)", proc.stdout)
+
+    def test_live_failed_auto_apply_and_redacted_preview(self):
+        with tempfile.TemporaryDirectory(prefix="agentcage_preview_") as directory:
+            root = Path(directory)
+            secret = "fixture" + "-visible-in-container"
+            (root / ".env").write_text(f"ACAGE_PREVIEW={secret}\n", encoding="utf-8")
+            note = root / "note.txt"
+            note.write_text("before\n", encoding="utf-8")
+            args = [sys.executable, "-m", "agentcage", "run", "--cwd", directory]
+            preview = subprocess.run(
+                [*args, "--dry-run", "--show-diff", "--pass-env", "ACAGE_PREVIEW", "--shell", "--",
+                 'printf "%s\\n" "$ACAGE_PREVIEW" > note.txt'],
+                capture_output=True, encoding="utf-8", timeout=40,
+            )
+            self.assertEqual(preview.returncode, 0, preview.stderr)
+            self.assertIn("+[REDACTED_BY_AGENTCAGE]", preview.stdout)
+            self.assertNotIn(secret, preview.stdout + preview.stderr)
+            failure = subprocess.run(
+                [*args, "--yes", "--shell", "--", "echo after > note.txt; exit 7"],
+                capture_output=True, encoding="utf-8", timeout=40,
+            )
+            self.assertEqual(failure.returncode, 7, failure.stderr)
+            self.assertEqual(note.read_text(encoding="utf-8"), "before\n")
+            self.assertEqual(load_history(root), [])
 
     def test_live_docker_config_allow_write_select_and_show(self):
         with tempfile.TemporaryDirectory(prefix="agentcage_v030_") as directory:

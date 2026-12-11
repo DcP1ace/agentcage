@@ -33,9 +33,11 @@ from agentcage.cloak import (
     cloak_env_content,
     is_env_secret_file,
     is_excluded_secret_file,
+    matches_extra_exclude,
     parse_env_assignments,
     validate_env_var_name,
 )
+from agentcage.config import CONFIG_FILE_NAME
 
 STATE_DIR_NAME = ".agentcage"
 SNAPSHOTS_DIR_NAME = "snapshots"
@@ -260,6 +262,7 @@ def _stage_files(
         dirnames[:] = sorted(
             name for name in dirnames
             if name.lower() not in IGNORED_DIRS
+            and Path(dirpath) / name != shadow_dir
             and (info := _lstat(Path(dirpath) / name)) is not None
             and not _is_link(info)
         )
@@ -276,8 +279,12 @@ def _stage_files(
             ):
                 continue
             rel_posix = src.relative_to(host_root).as_posix()
+            if rel_posix.lower() == CONFIG_FILE_NAME:
+                continue
 
-            if cloak_secrets and is_excluded_secret_file(rel_posix, extra_globs=extra_exclude):
+            if matches_extra_exclude(rel_posix, extra_exclude) or (
+                cloak_secrets and is_excluded_secret_file(rel_posix)
+            ):
                 report.excluded_secret_files.append(rel_posix)
                 continue
 
@@ -388,7 +395,10 @@ def compute_workspace_diff(
             if not stat.S_ISREG(info.st_mode):
                 raise ValueError(f"Expected a regular file in shadow workspace: {rel_posix}")
 
-            if rel_posix in protected or _protected_path(rel_posix, extra_exclude=extra_exclude):
+            if (
+                rel_posix in protected or rel_posix.lower() == CONFIG_FILE_NAME
+                or _protected_path(rel_posix, extra_exclude=extra_exclude)
+            ):
                 # If agent tried to create a brand-new secret file or touch a cloaked one, keep host untouched
                 if rel_posix not in protected:
                     result.blocked_secret_writes.append(rel_posix)
@@ -419,7 +429,10 @@ def compute_workspace_diff(
 
     blocked_links = set(result.blocked_symlinks)
     for rel_posix in sorted(baseline_hashes.keys()):
-        if rel_posix in protected:
+        if (
+            rel_posix in protected or rel_posix.lower() == CONFIG_FILE_NAME
+            or _protected_path(rel_posix, extra_exclude=extra_exclude)
+        ):
             continue
         if rel_posix not in seen_shadow:
             if any(parent.as_posix() in blocked_links for parent in PurePosixPath(rel_posix).parents):
@@ -597,6 +610,8 @@ def _apply_preflight(host_root: Path, shadow_dir: Path, diff: WorkspaceDiff) -> 
     targets: set[Path] = set()
     new_dirs: set[Path] = set()
     for change in diff.all_changes:
+        if change.rel_path.lower() == CONFIG_FILE_NAME:
+            raise ValueError(f"Writeback cannot replace {CONFIG_FILE_NAME}")
         dst = _workspace_file(host_root, change.rel_path)
         if dst in targets:
             raise ValueError(f"Multiple changes target the same path: {change.rel_path}")

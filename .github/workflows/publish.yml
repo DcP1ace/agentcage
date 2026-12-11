@@ -60,7 +60,7 @@ jobs:
           python -m venv "$RUNNER_TEMP/wheel-smoke"
           "$RUNNER_TEMP/wheel-smoke/bin/pip" install dist/*.whl
           "$RUNNER_TEMP/wheel-smoke/bin/agentcage" --version
-          "$RUNNER_TEMP/wheel-smoke/bin/agentcage" audit .
+          "$RUNNER_TEMP/wheel-smoke/bin/agentcage" audit --strict .
 
       - name: Upload distribution artifacts
         uses: actions/upload-artifact@v4

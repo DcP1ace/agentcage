@@ -5,6 +5,7 @@ Commands:
   agentcage run [options] -- <command>   Run a command inside a cloaked Docker cage
   agentcage undo [snapshot_id]           Roll back the last approved caged run
   agentcage history                      Show applied runs & rollback snapshots
+  agentcage prune [--keep N | --all]     Clean up undone and older snapshots
   agentcage audit [dir]                  Scan a repo for exposed secrets & cage readiness
   agentcage doctor                       Check Docker engine & local sandbox images
 """
@@ -17,6 +18,7 @@ import os
 import shlex
 import shutil
 import sys
+import threading
 from pathlib import Path
 
 from agentcage import __version__
@@ -27,6 +29,8 @@ from agentcage.workspace import (
     apply_changes,
     compute_workspace_diff,
     load_history,
+    prune_snapshots,
+    resolve_pass_env,
     stage_workspace,
     undo_snapshot,
 )
@@ -121,14 +125,29 @@ def cmd_audit(args: argparse.Namespace) -> int:
     if not target.exists():
         print(S.red(f"Path not found: {target}"), file=sys.stderr)
         return 1
+    if args.fail_under is not None and not (0 <= args.fail_under <= 100):
+        raise ValueError("--fail-under must be between 0 and 100")
 
     report = audit_workspace(target)
     docker_info = inspect_docker()
     report["docker_ready"] = docker_info["ok"]
 
+    failure_reasons: list[str] = []
+    if args.strict:
+        if report["unignored_secret_files"]:
+            failure_reasons.append(f"{len(report['unignored_secret_files'])} unignored secret file(s)")
+        if report["inline_secret_leaks"]:
+            failure_reasons.append(f"{len(report['inline_secret_leaks'])} hardcoded secret leak(s)")
+    if args.fail_under is not None and report["score"] < args.fail_under:
+        failure_reasons.append(f"score {report['score']} is below --fail-under {args.fail_under}")
+
+    passed = not failure_reasons
+    report["passed"] = passed
+    report["failure_reasons"] = failure_reasons
+
     if args.json:
         print(json.dumps(report, ensure_ascii=False, indent=2))
-        return 0
+        return 0 if passed else 1
 
     score = report["score"]
     score_str = S.green(f"{score}/100") if score >= 80 else S.yellow(f"{score}/100") if score >= 50 else S.red(f"{score}/100")
@@ -156,6 +175,45 @@ def cmd_audit(args: argparse.Namespace) -> int:
     else:
         print(f"  Hardcoded secrets: {S.green('0 found')}")
 
+    if not passed:
+        print(S.red(f"\nAudit gate failed: {'; '.join(failure_reasons)}."), file=sys.stderr)
+        return 1
+
+    return 0
+
+
+def _format_bytes(num_bytes: int) -> str:
+    if num_bytes < 1024:
+        return f"{num_bytes} B"
+    if num_bytes < 1024 * 1024:
+        return f"{num_bytes / 1024:.1f} KB"
+    return f"{num_bytes / (1024 * 1024):.1f} MB"
+
+
+def cmd_prune(args: argparse.Namespace) -> int:
+    root = Path(args.cwd).resolve()
+    keep = 0 if args.all else args.keep
+    res = prune_snapshots(root, keep=keep)
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
+
+    if not res["removed_ids"]:
+        print(f"Nothing to prune (kept {res['kept']} snapshot(s)).")
+    else:
+        print(
+            S.green(
+                f"Pruned {len(res['removed_ids'])} snapshot(s), "
+                f"freed {_format_bytes(res['freed_bytes'])} (kept {res['kept']})."
+            )
+        )
+    if res["skipped_pending"]:
+        print(
+            S.yellow(
+                f"Preserved {len(res['skipped_pending'])} pending recovery snapshot(s): "
+                f"{', '.join(res['skipped_pending'])} (run `agentcage undo` first)"
+            )
+        )
     return 0
 
 
@@ -223,6 +281,8 @@ def cmd_run(args: argparse.Namespace) -> int:
     command = raw_cmd[0] if args.shell else raw_cmd
     cmd_str = raw_cmd[0] if args.shell else shlex.join(raw_cmd)
 
+    passed_env = resolve_pass_env(host_root, args.pass_env)
+
     docker_info = inspect_docker()
     if not docker_info["ok"]:
         print(S.red(f"Docker is not ready: {docker_info['error']}"), file=sys.stderr)
@@ -235,14 +295,39 @@ def cmd_run(args: argparse.Namespace) -> int:
             host_root, cloak_secrets=not args.no_cloak
         )
         net_label = "allowed" if args.allow_net else "offline (--network none)"
+        env_label = f" | pass-env: {', '.join(passed_env.keys())}" if passed_env else ""
         print(
             S.dim(
                 f"[agentcage] staged {len(baseline_hashes)} files | "
                 f"cloaked {len(cloak_report.cloaked_env_files)} .env | "
                 f"omitted {len(cloak_report.excluded_secret_files)} secret files | "
-                f"net: {net_label}"
+                f"net: {net_label}{env_label}"
             )
         )
+
+        redaction_secrets = list(cloak_report.masked_values)
+        for val in passed_env.values():
+            if len(val) >= 6:
+                redaction_secrets.append(val)
+
+        stream_lock = threading.Lock()
+        stream_state = {"redacts": 0, "out_ended_nl": True, "err_ended_nl": True}
+
+        def _handle_out(line: str) -> None:
+            cleaned, hits = redact_output(line, redaction_secrets)
+            with stream_lock:
+                stream_state["redacts"] += hits
+                sys.stdout.write(cleaned)
+                sys.stdout.flush()
+                stream_state["out_ended_nl"] = cleaned.endswith("\n")
+
+        def _handle_err(line: str) -> None:
+            cleaned, hits = redact_output(line, redaction_secrets)
+            with stream_lock:
+                stream_state["redacts"] += hits
+                sys.stderr.write(cleaned)
+                sys.stderr.flush()
+                stream_state["err_ended_nl"] = cleaned.endswith("\n")
 
         result = run_in_docker_cage(
             shadow_dir=shadow_dir,
@@ -253,21 +338,22 @@ def cmd_run(args: argparse.Namespace) -> int:
             cpus=args.cpus,
             pids_limit=args.pids_limit,
             timeout_sec=args.timeout,
+            pass_env=passed_env,
+            on_stdout_line=_handle_out,
+            on_stderr_line=_handle_err,
         )
 
-        stdout_clean, out_redacts = redact_output(result.stdout, cloak_report.masked_values)
-        stderr_clean, err_redacts = redact_output(result.stderr, cloak_report.masked_values)
+        if not stream_state["out_ended_nl"]:
+            sys.stdout.write("\n")
+            sys.stdout.flush()
+        if not stream_state["err_ended_nl"]:
+            sys.stderr.write("\n")
+            sys.stderr.flush()
+        if result.timed_out:
+            sys.stderr.write(f"agentcage: command timed out after {args.timeout}s and container was killed.\n")
+            sys.stderr.flush()
 
-        if stdout_clean:
-            sys.stdout.write(stdout_clean)
-            if not stdout_clean.endswith("\n"):
-                sys.stdout.write("\n")
-        if stderr_clean:
-            sys.stderr.write(stderr_clean)
-            if not stderr_clean.endswith("\n"):
-                sys.stderr.write("\n")
-
-        total_redacts = out_redacts + err_redacts
+        total_redacts = stream_state["redacts"]
         if total_redacts:
             print(S.yellow(f"[agentcage] redacted {total_redacts} secret occurrence(s) from output."))
 
@@ -338,6 +424,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--pids-limit", type=int, default=128, help="Max container processes (default: 128)")
     p_run.add_argument("--timeout", type=int, default=120, help="Hard timeout in seconds (default: 120)")
     p_run.add_argument("--no-cloak", action="store_true", help="Disable automatic .env and secret file cloaking")
+    p_run.add_argument(
+        "--pass-env",
+        action="append",
+        default=[],
+        metavar="VAR",
+        help="Allowlist an env var name (from host env or .env) into the cage; still redacted from output",
+    )
     p_run.add_argument("--shell", action="store_true", help="Run one shell expression after -- using sh -c")
     p_run.add_argument("--show-diff", action="store_true", help="Print full unified diff before prompting")
     p_run.add_argument("-y", "--yes", action="store_true", help="Auto-apply changes without interactive prompt")
@@ -358,9 +451,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_hist.add_argument("--json", action="store_true", help="Output JSON")
     p_hist.set_defaults(func=cmd_history)
 
+    # prune
+    p_prune = sub.add_parser("prune", help="Clean up undone and older snapshots under .agentcage/snapshots/")
+    p_prune.add_argument("--keep", type=int, default=10, help="Number of newest active snapshots to keep (default: 10)")
+    p_prune.add_argument("--all", action="store_true", help="Remove all non-pending snapshots (keeps pending recovery)")
+    p_prune.add_argument("--cwd", default=".", help="Workspace directory (default: current directory)")
+    p_prune.add_argument("--json", action="store_true", help="Output JSON")
+    p_prune.set_defaults(func=cmd_prune)
+
     # audit
     p_audit = sub.add_parser("audit", help="Scan a directory for exposed .env files, keys, and hardcoded secrets")
     p_audit.add_argument("path", nargs="?", default=".", help="Directory to scan (default: current directory)")
+    p_audit.add_argument("--strict", action="store_true", help="Exit non-zero on unignored secrets or hardcoded leaks")
+    p_audit.add_argument("--fail-under", type=int, default=None, metavar="SCORE", help="Exit non-zero if safety score < SCORE (0-100)")
     p_audit.add_argument("--json", action="store_true", help="Output JSON")
     p_audit.set_defaults(func=cmd_audit)
 

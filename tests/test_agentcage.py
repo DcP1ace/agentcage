@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import shutil
@@ -10,17 +11,25 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from agentcage import workspace
-from agentcage.cloak import audit_workspace, cloak_env_content, redact_output
+from agentcage import cli, workspace
+from agentcage.cloak import (
+    audit_workspace,
+    cloak_env_content,
+    redact_output,
+    validate_env_var_name,
+)
 from agentcage.docker_runner import inspect_docker, run_in_docker_cage
 from agentcage.workspace import (
     apply_changes,
     compute_workspace_diff,
     load_history,
+    prune_snapshots,
+    resolve_pass_env,
     stage_workspace,
     undo_snapshot,
 )
@@ -237,6 +246,172 @@ class TestShadowWorkspaceAndUndo(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Link blocked"):
                 workspace._workspace_file(self.host_dir, "nested/file.txt")
 
+    def test_validate_and_resolve_pass_env(self):
+        self.assertEqual(validate_env_var_name("OPENAI_API_KEY"), "OPENAI_API_KEY")
+        for bad in ("OPENAI_API_KEY=secret", "1BAD", "BAD-NAME", "FOO;BAR", ""):
+            with self.assertRaises(ValueError):
+                validate_env_var_name(bad)
+
+        # Fallback to .env when not in host os.environ
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("API_KEY", None)
+            resolved = resolve_pass_env(self.host_dir, ["API_KEY", "API_KEY"])
+            self.assertEqual(resolved, {"API_KEY": self.fake_host_key})
+
+        # Host environment takes precedence over .env
+        host_override = "sk-" + "hostoverridevalue1234567"
+        with patch.dict(os.environ, {"API_KEY": host_override}):
+            resolved = resolve_pass_env(self.host_dir, ["API_KEY"])
+            self.assertEqual(resolved, {"API_KEY": host_override})
+
+        # Missing variable fails fast
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("MISSING_CAGE_VAR", None)
+            with self.assertRaisesRegex(ValueError, "was not found"):
+                resolve_pass_env(self.host_dir, ["MISSING_CAGE_VAR"])
+
+    def test_redact_output_scrubs_multiline_secret_segments(self):
+        secret = "line-one-secret-token-1234\nline-two-secret-token-5678"
+        cleaned, hits = redact_output("leaked: line-two-secret-token-5678\n", known_secrets=[secret])
+        self.assertNotIn("line-two-secret-token-5678", cleaned)
+        self.assertGreaterEqual(hits, 1)
+
+    def test_audit_ignore_pragma_and_cli_strict_and_fail_under(self):
+        clean_dir = Path(tempfile.mkdtemp(prefix="agentcage_audit_"))
+        try:
+            fake_leak = "sk-" + "leakedtoken1234567890abcdef"
+            (clean_dir / "fixture.py").write_text(
+                f'DEMO = "{fake_leak}"  # agentcage: ignore\n', encoding="utf-8"
+            )
+            report = audit_workspace(clean_dir)
+            self.assertEqual(report["inline_secret_leaks"], [])
+            self.assertEqual(report["score"], 100)
+
+            buf_out, buf_err = io.StringIO(), io.StringIO()
+            with redirect_stdout(buf_out), redirect_stderr(buf_err):
+                rc = cli.main(["audit", "--strict", "--fail-under", "100", "--json", str(clean_dir)])
+            self.assertEqual(rc, 0)
+            payload = json.loads(buf_out.getvalue())
+            self.assertTrue(payload["passed"])
+
+            # Add an unignored real leak -> both --strict and --fail-under must fail
+            (clean_dir / "bad.py").write_text(f'REAL = "{fake_leak}"\n', encoding="utf-8")
+            buf_out, buf_err = io.StringIO(), io.StringIO()
+            with redirect_stdout(buf_out), redirect_stderr(buf_err):
+                rc_strict = cli.main(["audit", "--strict", str(clean_dir)])
+            self.assertEqual(rc_strict, 1)
+            self.assertIn("Audit gate failed", buf_err.getvalue())
+
+            buf_out, buf_err = io.StringIO(), io.StringIO()
+            with redirect_stdout(buf_out), redirect_stderr(buf_err):
+                rc_score = cli.main(["audit", "--fail-under", "95", "--json", str(clean_dir)])
+            self.assertEqual(rc_score, 1)
+            self.assertFalse(json.loads(buf_out.getvalue())["passed"])
+        finally:
+            shutil.rmtree(clean_dir, ignore_errors=True)
+
+    def test_apply_creates_gitignore_and_prune_preserves_pending(self):
+        # Prune on workspace with no .agentcage dir does not create one
+        empty_res = prune_snapshots(self.host_dir, keep=5)
+        self.assertEqual(empty_res["removed_ids"], [])
+        self.assertFalse((self.host_dir / ".agentcage").exists())
+
+        # Create 3 applied snapshots, undo the 1st, then simulate a 4th pending recovery snapshot
+        snap_ids: list[str] = []
+        for idx in range(3):
+            sh_dir, report, baseline = stage_workspace(self.host_dir)
+            try:
+                (sh_dir / "app.py").write_text(f"print('v{idx + 2}')\n", encoding="utf-8")
+                diff = compute_workspace_diff(self.host_dir, sh_dir, report, baseline)
+                manifest = apply_changes(self.host_dir, sh_dir, diff, f"step-{idx}")
+                snap_ids.append(manifest["id"])
+            finally:
+                shutil.rmtree(sh_dir, ignore_errors=True)
+
+        # Verify automatic .agentcage/.gitignore was created
+        gi = self.host_dir / ".agentcage" / ".gitignore"
+        self.assertTrue(gi.exists())
+        self.assertIn("*", gi.read_text(encoding="utf-8").splitlines())
+
+        # Undo the latest snapshot so we have 2 active + 1 undone
+        undo_snapshot(self.host_dir)
+
+        # Create an orphan snapshot directory to ensure prune cleans it too
+        orphan = self.host_dir / ".agentcage" / "snapshots" / "20200101-000000-000001"
+        orphan.mkdir(parents=True)
+        (orphan / "junk.txt").write_text("orphan data\n", encoding="utf-8")
+
+        # Create a pending recovery snapshot (must NEVER be pruned)
+        self.shadow_dir, report, baseline = stage_workspace(self.host_dir)
+        (self.shadow_dir / "app.py").write_text("print('pending')\n", encoding="utf-8")
+        (self.shadow_dir / "keep.txt").write_text("pending-fail\n", encoding="utf-8")
+        diff = compute_workspace_diff(self.host_dir, self.shadow_dir, report, baseline)
+        copy_file = workspace._copy_into_workspace
+
+        def fail_second(src, host_root, rel_path, before, after):
+            if rel_path == "keep.txt":
+                raise OSError("boom")
+            return copy_file(src, host_root, rel_path, before, after)
+
+        with patch.object(workspace, "_copy_into_workspace", side_effect=fail_second):
+            with self.assertRaisesRegex(ValueError, "requires recovery"):
+                apply_changes(self.host_dir, self.shadow_dir, diff, "pending-step")
+
+        pending_id = load_history(self.host_dir)[-1]["id"]
+
+        # Prune keeping 1 active snapshot -> removes 1 old active + 1 undone + 1 orphan, keeps 1 active + 1 pending
+        res = prune_snapshots(self.host_dir, keep=1)
+        self.assertGreater(res["freed_bytes"], 0)
+        self.assertEqual(res["kept"], 2)
+        self.assertEqual(res["skipped_pending"], [pending_id])
+        self.assertIn(snap_ids[0], res["removed_ids"])
+        self.assertIn(snap_ids[2], res["removed_ids"])
+        self.assertIn("20200101-000000-000001", res["removed_ids"])
+        self.assertFalse(orphan.exists())
+        self.assertTrue((self.host_dir / ".agentcage" / "snapshots" / pending_id).exists())
+
+        # Prune with keep=0 (--all) still preserves pending snapshot
+        res_all = prune_snapshots(self.host_dir, keep=0)
+        self.assertEqual(res_all["kept"], 1)
+        self.assertEqual(res_all["skipped_pending"], [pending_id])
+        self.assertEqual([e["id"] for e in load_history(self.host_dir)], [pending_id])
+
+    def test_docker_runner_never_places_pass_env_value_in_argv_and_streams(self):
+        fake_secret = "tok_" + "never_in_docker_argv_777"
+        captured: dict = {}
+
+        class FakeProc:
+            def __init__(self, cmd, **kwargs):
+                captured["cmd"] = list(cmd)
+                captured["env"] = dict(kwargs.get("env") or {})
+                self.stdout = io.BytesIO(b"line1\nline2\n")
+                self.stderr = io.BytesIO(b"warn1\n")
+                self.stdin = None
+
+            def wait(self, timeout=None):
+                return 0
+
+        out_lines: list[str] = []
+        err_lines: list[str] = []
+        with patch("agentcage.docker_runner.subprocess.Popen", side_effect=FakeProc):
+            res = run_in_docker_cage(
+                self.host_dir,
+                ["python3", "-V"],
+                image="python:3.12-slim",
+                pass_env={"OPENAI_API_KEY": fake_secret},
+                on_stdout_line=out_lines.append,
+                on_stderr_line=err_lines.append,
+            )
+
+        self.assertTrue(res.ok)
+        self.assertEqual(out_lines, ["line1\n", "line2\n"])
+        self.assertEqual(err_lines, ["warn1\n"])
+        # Secret VALUE must never appear in CLI argv, only `-e OPENAI_API_KEY`
+        self.assertNotIn(fake_secret, " ".join(captured["cmd"]))
+        idx = captured["cmd"].index("OPENAI_API_KEY")
+        self.assertEqual(captured["cmd"][idx - 1], "-e")
+        self.assertEqual(captured["env"].get("OPENAI_API_KEY"), fake_secret)
+
 
 class TestLiveDockerCage(unittest.TestCase):
     def setUp(self):
@@ -303,6 +478,54 @@ class TestLiveDockerCage(unittest.TestCase):
             self.assertIn("Snapshot saved", shell.stdout)
             self.assertIn("+hello", shell.stdout)
             self.assertEqual((Path(directory) / "note.txt").read_text(encoding="utf-8"), "hello\n")
+
+    def test_pass_env_and_streaming_redaction_in_docker(self):
+        with tempfile.TemporaryDirectory(prefix="agentcage_passenv_") as directory:
+            root = Path(directory)
+            allowed_val = "tok_allow_" + "visible_inside_cage_999"
+            blocked_val = "tok_block_" + "must_stay_cloaked_888"
+            (root / ".env").write_text(
+                f"ALLOWED_KEY={allowed_val}\nDB_SECRET={blocked_val}\n", encoding="utf-8"
+            )
+
+            # 1. Verify streaming callbacks and selective env injection via runner API
+            shadow_dir, _, _ = stage_workspace(root, cloak_secrets=True)
+            streamed: list[str] = []
+            try:
+                passed = resolve_pass_env(root, ["ALLOWED_KEY"])
+                res = run_in_docker_cage(
+                    shadow_dir,
+                    "printf 'env_len=%s\\n' \"${#ALLOWED_KEY}\"; printf 'db_env=%s\\n' \"$DB_SECRET\"; cat .env",
+                    allow_net=False,
+                    timeout_sec=20,
+                    pass_env=passed,
+                    on_stdout_line=streamed.append,
+                )
+                self.assertTrue(res.ok, res.stderr)
+                self.assertGreaterEqual(len(streamed), 3)
+                self.assertIn(f"env_len={len(allowed_val)}", res.stdout)
+                self.assertIn("db_env=\n", res.stdout)
+                self.assertIn("__CAGED_SECRET_1__", res.stdout)
+                self.assertNotIn(blocked_val, res.stdout)
+            finally:
+                shutil.rmtree(shadow_dir, ignore_errors=True)
+
+            # 2. Verify CLI `--pass-env` still redacts the passed secret if printed to stdout
+            proc = subprocess.run(
+                [
+                    sys.executable, "-m", "agentcage", "run",
+                    "--cwd", directory,
+                    "--pass-env", "ALLOWED_KEY",
+                    "--shell", "--",
+                    "echo leaked=$ALLOWED_KEY",
+                ],
+                capture_output=True, encoding="utf-8", timeout=40,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("pass-env: ALLOWED_KEY", proc.stdout)
+            self.assertIn("leaked=[REDACTED_BY_AGENTCAGE]", proc.stdout)
+            self.assertNotIn(allowed_val, proc.stdout)
+            self.assertIn("redacted 1 secret occurrence(s)", proc.stdout)
 
 
 if __name__ == "__main__":

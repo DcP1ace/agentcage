@@ -20,6 +20,7 @@ import os
 import shutil
 import stat
 import tempfile
+from collections.abc import Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -31,6 +32,8 @@ from agentcage.cloak import (
     cloak_env_content,
     is_env_secret_file,
     is_excluded_secret_file,
+    parse_env_assignments,
+    validate_env_var_name,
 )
 
 STATE_DIR_NAME = ".agentcage"
@@ -361,10 +364,76 @@ def _snapshot_path(host_root: Path, snapshot_id: str) -> Path:
     return _safe_path(host_root, f"{STATE_DIR_NAME}/{SNAPSHOTS_DIR_NAME}/{snapshot_id}")
 
 
+def _ensure_state_gitignore(host_root: Path) -> None:
+    """Create `.agentcage/.gitignore` automatically so snapshots are never committed."""
+    gi = _safe_path(host_root, f"{STATE_DIR_NAME}/.gitignore")
+    info = _lstat(gi)
+    if info is not None:
+        if _is_link(info) or not stat.S_ISREG(info.st_mode):
+            raise ValueError("Invalid .agentcage/.gitignore")
+        return
+    fd, name = tempfile.mkstemp(dir=gi.parent)
+    temp = Path(name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write("# Automatically created by agentcage. Do not commit local snapshots or locks.\n*\n")
+        os.replace(temp, gi)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def resolve_pass_env(host_root: Path, var_names: Sequence[str]) -> dict[str, str]:
+    """
+    Resolve explicitly allowlisted `--pass-env` variable names from the host
+    environment first, falling back to the top-level `.env` file in `host_root`.
+    Never accepts `KEY=VALUE` on the command line and never follows symlinks.
+    """
+    unique_names: list[str] = []
+    seen: set[str] = set()
+    for raw in var_names:
+        name = validate_env_var_name(raw)
+        if name not in seen:
+            seen.add(name)
+            unique_names.append(name)
+
+    if not unique_names:
+        return {}
+
+    host_root = host_root.resolve()
+    dotenv_cache: dict[str, str] | None = None
+    resolved: dict[str, str] = {}
+
+    for name in unique_names:
+        env_val = os.environ.get(name)
+        if env_val:
+            resolved[name] = env_val
+            continue
+
+        if dotenv_cache is None:
+            env_path = _safe_path(host_root, ".env")
+            info = _lstat(env_path)
+            if info is not None and not _is_link(info) and stat.S_ISREG(info.st_mode):
+                dotenv_cache = parse_env_assignments(env_path.read_text(encoding="utf-8-sig"))
+            else:
+                dotenv_cache = {}
+
+        dotenv_val = dotenv_cache.get(name, "")
+        if dotenv_val:
+            resolved[name] = dotenv_val
+            continue
+
+        raise ValueError(
+            f"--pass-env variable {name!r} was not found (or is empty) in the host environment or .env."
+        )
+
+    return resolved
+
+
 @contextmanager
 def _workspace_lock(host_root: Path):
     lock_path = _safe_path(host_root, f"{STATE_DIR_NAME}/lock")
     lock_path.parent.mkdir(exist_ok=True)
+    _ensure_state_gitignore(host_root)
     with lock_path.open("a+b") as lock:
         try:
             if os.name == "nt":
@@ -618,3 +687,91 @@ def _undo_locked(host_root: Path, snapshot_id: str | None) -> dict:
         "restored": restored_files,
         "removed": removed_added,
     }
+
+
+def _dir_size_bytes(directory: Path) -> int:
+    total = 0
+    for dirpath, dirnames, filenames in os.walk(directory, followlinks=False):
+        dirnames[:] = [
+            d for d in dirnames
+            if (info := _lstat(Path(dirpath) / d)) is not None and not _is_link(info)
+        ]
+        for fname in filenames:
+            info = _lstat(Path(dirpath) / fname)
+            if info is not None and not _is_link(info) and stat.S_ISREG(info.st_mode):
+                total += info.st_size
+    return total
+
+
+def prune_snapshots(host_root: Path, keep: int = 10) -> dict:
+    """
+    Prune undone and older applied snapshots under `.agentcage/snapshots/`,
+    always preserving any `pending` snapshot that requires crash recovery.
+    """
+    if keep < 0:
+        raise ValueError("--keep must be >= 0")
+
+    host_root = host_root.resolve()
+    state_dir = _safe_path(host_root, STATE_DIR_NAME)
+    if _lstat(state_dir) is None:
+        return {"removed_ids": [], "kept": 0, "skipped_pending": [], "freed_bytes": 0}
+
+    with _workspace_lock(host_root):
+        history = load_history(host_root)
+        active_indices = [
+            i for i, entry in enumerate(history)
+            if not entry.get("undone") and entry.get("status") != "pending"
+        ]
+        keep_active = set(active_indices[-keep:]) if keep > 0 else set()
+
+        kept_entries: list[dict] = []
+        pruned_entries: list[dict] = []
+        skipped_pending: list[str] = []
+
+        for i, entry in enumerate(history):
+            if entry.get("status") == "pending":
+                kept_entries.append(entry)
+                skipped_pending.append(entry["id"])
+            elif i in keep_active:
+                kept_entries.append(entry)
+            else:
+                pruned_entries.append(entry)
+
+        removed_ids: list[str] = []
+        freed_bytes = 0
+
+        for entry in pruned_entries:
+            snap_id = entry["id"]
+            snap_dir = _snapshot_path(host_root, snap_id)
+            info = _lstat(snap_dir)
+            if info is not None and not _is_link(info) and stat.S_ISDIR(info.st_mode):
+                freed_bytes += _dir_size_bytes(snap_dir)
+                shutil.rmtree(snap_dir)
+            removed_ids.append(snap_id)
+
+        # Also clean up orphaned snapshot directories not referenced by remaining history
+        kept_ids = {entry["id"] for entry in kept_entries}
+        snapshots_root = _safe_path(host_root, f"{STATE_DIR_NAME}/{SNAPSHOTS_DIR_NAME}")
+        sroot_info = _lstat(snapshots_root)
+        if sroot_info is not None and not _is_link(sroot_info) and stat.S_ISDIR(sroot_info.st_mode):
+            for child in sorted(snapshots_root.iterdir()):
+                if child.name in kept_ids:
+                    continue
+                if not child.name or any(ch not in "0123456789-" for ch in child.name):
+                    continue
+                cinfo = _lstat(child)
+                if cinfo is not None and not _is_link(cinfo) and stat.S_ISDIR(cinfo.st_mode):
+                    freed_bytes += _dir_size_bytes(child)
+                    shutil.rmtree(child)
+                    if child.name not in removed_ids:
+                        removed_ids.append(child.name)
+
+        if history or kept_entries:
+            _save_history(host_root, kept_entries)
+
+        return {
+            "removed_ids": removed_ids,
+            "kept": len(kept_entries),
+            "skipped_pending": skipped_pending,
+            "freed_bytes": freed_bytes,
+        }

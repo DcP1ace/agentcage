@@ -78,6 +78,8 @@ SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("Private Key Block", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----")),
 ]
 
+ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+AUDIT_IGNORE_RE = re.compile(r"(?:#|//)\s*agentcage:\s*ignore\b", re.IGNORECASE)
 ENV_ASSIGNMENT = re.compile(r"([ \t]*(?:export[ \t]+)?)([A-Za-z_][A-Za-z0-9_]*)([ \t]*=[ \t]*)")
 ENV_QUOTED_VALUE = {
     '"': re.compile(r'"([^"\\]*(?:\\[\s\S][^"\\]*)*)"'),
@@ -114,27 +116,31 @@ def is_excluded_secret_file(rel_posix: str) -> bool:
     return any(fnmatch.fnmatch(name, pat) for pat in EXCLUDED_SECRET_GLOBS)
 
 
-def cloak_env_content(content: str, start_index: int = 1) -> tuple[str, list[str], int]:
-    """
-    Replace real values in a .env file with deterministic dummy tokens while
-    keeping comments and variable names intact.
-    """
-    out_lines: list[str] = []
-    real_secrets: list[str] = []
-    counter = start_index
+def validate_env_var_name(name: str) -> str:
+    """Validate an allowlisted environment variable name (never accepts KEY=VALUE)."""
+    if not isinstance(name, str) or "=" in name or not ENV_NAME_RE.match(name):
+        raise ValueError(
+            f"Invalid environment variable name {name!r}. "
+            "Pass the variable name only (e.g. OPENAI_API_KEY), never KEY=VALUE."
+        )
+    return name
 
+
+def _iter_dotenv_entries(content: str):
+    """Yield (line_end, raw_line_or_none, (prefix, key, equals, value) or None) for dotenv text."""
     content = content.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
     if "\x00" in content:
         raise ValueError("Invalid dotenv text")
 
     position = 0
-    while position < len(content):
+    length = len(content)
+    while position < length:
         line_end = content.find("\n", position)
         if line_end == -1:
-            line_end = len(content)
+            line_end = length
         line = content[position:line_end]
         if not line.strip() or line.lstrip().startswith("#"):
-            masked = line
+            yield line_end < length, line, None
         else:
             match = ENV_ASSIGNMENT.match(content, position)
             if match is None:
@@ -148,7 +154,7 @@ def cloak_env_content(content: str, start_index: int = 1) -> tuple[str, list[str
                     raise ValueError("Unterminated quoted dotenv value")
                 line_end = content.find("\n", value_match.end())
                 if line_end == -1:
-                    line_end = len(content)
+                    line_end = length
                 suffix = content[value_match.end():line_end].strip()
                 if suffix and not suffix.startswith("#"):
                     raise ValueError("Unsupported suffix on quoted dotenv value")
@@ -158,6 +164,34 @@ def cloak_env_content(content: str, start_index: int = 1) -> tuple[str, list[str
                 value = "" if raw_value.startswith("#") else ENV_INLINE_COMMENT.split(raw_value, 1)[0].strip()
                 if value.endswith("\\"):
                     raise ValueError("Unsupported dotenv continuation")
+            yield line_end < length, None, (prefix, key, equals, value)
+        position = line_end + 1
+
+
+def parse_env_assignments(content: str) -> dict[str, str]:
+    """Parse KEY=VALUE pairs from a valid dotenv file using the strict cloaking grammar."""
+    parsed: dict[str, str] = {}
+    for _, _, entry in _iter_dotenv_entries(content):
+        if entry is not None:
+            _, key, _, value = entry
+            parsed[key] = value
+    return parsed
+
+
+def cloak_env_content(content: str, start_index: int = 1) -> tuple[str, list[str], int]:
+    """
+    Replace real values in a .env file with deterministic dummy tokens while
+    keeping comments and variable names intact.
+    """
+    out_lines: list[str] = []
+    real_secrets: list[str] = []
+    counter = start_index
+
+    for has_newline, passthrough_line, entry in _iter_dotenv_entries(content):
+        if entry is None:
+            masked = passthrough_line or ""
+        else:
+            prefix, key, equals, value = entry
             masked = f"{prefix}{key}{equals}"
             if value:
                 if len(value) >= 6:
@@ -165,11 +199,24 @@ def cloak_env_content(content: str, start_index: int = 1) -> tuple[str, list[str
                 masked += f"__CAGED_SECRET_{counter}__"
                 counter += 1
         out_lines.append(masked)
-        if line_end < len(content):
+        if has_newline:
             out_lines.append("\n")
-        position = line_end + 1
 
     return "".join(out_lines), real_secrets, counter
+
+
+def expand_redaction_secrets(known_secrets: list[str] | None) -> list[str]:
+    """Expand known secrets so line-by-line streaming also scrubs multiline secret segments."""
+    expanded: set[str] = set()
+    for secret in known_secrets or []:
+        if len(secret) >= 6:
+            expanded.add(secret)
+        if "\n" in secret:
+            for segment in secret.splitlines():
+                part = segment.strip()
+                if len(part) >= 12:
+                    expanded.add(part)
+    return sorted(expanded, key=len, reverse=True)
 
 
 def redact_output(text: str, known_secrets: list[str] | None = None) -> tuple[str, int]:
@@ -179,8 +226,8 @@ def redact_output(text: str, known_secrets: list[str] | None = None) -> tuple[st
     redacted = text
     hits = 0
 
-    for secret in sorted(set(known_secrets or []), key=len, reverse=True):
-        if len(secret) >= 6 and secret in redacted:
+    for secret in expand_redaction_secrets(known_secrets):
+        if secret in redacted:
             hits += redacted.count(secret)
             redacted = redacted.replace(secret, "[REDACTED_BY_AGENTCAGE]")
 
@@ -262,6 +309,8 @@ def audit_workspace(root: Path) -> dict:
                 continue
 
             for line_no, line in enumerate(text.splitlines(), start=1):
+                if AUDIT_IGNORE_RE.search(line):
+                    continue
                 for label, pattern in SECRET_PATTERNS:
                     if pattern.search(line):
                         inline_leaks.append({"file": rel, "line": line_no, "type": label})

@@ -1,0 +1,48 @@
+name: Bug Report
+description: Report a reproducible bug, platform issue, or unexpected sandbox behavior.
+title: "[bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Describe the bug clearly and concisely.
+      placeholder: Expected vs. actual behavior
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Command & reproduction steps
+      description: Exact `agentcage` command and minimal files needed to reproduce (redact any real secrets).
+      render: bash
+    validations:
+      required: true
+
+  - type: textarea
+    id: output
+    attributes:
+      label: Terminal output
+      description: Paste relevant output from `agentcage` or `agentcage doctor`.
+      render: text
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System
+      options:
+        - Windows
+        - macOS
+        - Linux
+    validations:
+      required: true
+
+  - type: input
+    id: versions
+    attributes:
+      label: Versions (`agentcage --version`, Python, Docker)
+      placeholder: e.g. agentcage 0.1.1, Python 3.12, Docker 27.x
+    validations:
+      required: true

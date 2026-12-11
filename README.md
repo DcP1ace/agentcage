@@ -10,6 +10,10 @@ Zero external Python dependencies. Works consistently on **Windows, macOS, and L
 
 [中文文档 (README.zh-CN.md)](README.zh-CN.md)
 
+<p align="center">
+  <img src="assets/demo.gif" alt="agentcage demo: .env cloaking, diff approval, and instant undo" width="820" />
+</p>
+
 ---
 
 ## Why agentcage?

@@ -6,6 +6,10 @@
 
 [English Documentation (README.md)](README.md)
 
+<p align="center">
+  <img src="assets/demo.gif" alt="agentcage 终端演示：.env 隐身、Diff 审批与一键撤回" width="820" />
+</p>
+
 ---
 
 ## 解决什么问题？

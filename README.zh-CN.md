@@ -43,12 +43,18 @@
 
 ## 快速开始
 
-### 安装（零依赖，1 秒装完）
+### 安装（零依赖，1 行命令）
 
 ```bash
-git clone https://github.com/DcP1ace/agentcage.git
-cd agentcage
-pip install -e .
+pip install agentcage-cli
+```
+
+> PyPI 包名为 `agentcage-cli`，安装后在终端中直接运行 `agentcage`。
+
+也可以直接从 GitHub 安装最新 `main` 分支：
+
+```bash
+pip install git+https://github.com/DcP1ace/agentcage.git
 ```
 
 ### 1. 检查沙盒环境

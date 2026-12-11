@@ -1,13 +1,14 @@
 [build-system]
-requires = ["setuptools>=64"]
+requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "agentcage"
-version = "0.1.1"
+name = "agentcage-cli"
+dynamic = ["version"]
 description = "Run any AI CLI or untrusted command in a 1-command Docker cage with automatic .env cloaking, diff approval, and instant undo."
-readme = "README.md"
-license = {text = "MIT"}
+readme = {file = "README.md", content-type = "text/markdown"}
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.10"
 authors = [
   {name = "DcP1ace"}
@@ -17,9 +18,12 @@ classifiers = [
   "Development Status :: 4 - Beta",
   "Environment :: Console",
   "Intended Audience :: Developers",
-  "License :: OSI Approved :: MIT License",
   "Operating System :: OS Independent",
   "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
   "Topic :: Security",
   "Topic :: Software Development :: Testing",
 ]
@@ -29,9 +33,13 @@ dependencies = []
 Homepage = "https://github.com/DcP1ace/agentcage"
 Repository = "https://github.com/DcP1ace/agentcage"
 Issues = "https://github.com/DcP1ace/agentcage/issues"
+Changelog = "https://github.com/DcP1ace/agentcage/releases"
 
 [project.scripts]
 agentcage = "agentcage.cli:main"
+
+[tool.setuptools.dynamic]
+version = {attr = "agentcage.__version__"}
 
 [tool.setuptools.packages.find]
 include = ["agentcage*"]

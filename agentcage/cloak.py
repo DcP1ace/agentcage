@@ -96,6 +96,7 @@ class CloakReport:
     cloaked_env_files: list[str] = field(default_factory=list)
     excluded_secret_files: list[str] = field(default_factory=list)
     masked_values: list[str] = field(default_factory=list)
+    baseline_modes: dict[str, int] = field(default_factory=dict)
 
     @property
     def protected_rel_paths(self) -> set[str]:

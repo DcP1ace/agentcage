@@ -9,7 +9,7 @@
 
 Zero external Python dependencies. Works consistently on **Windows, macOS, and Linux**.
 
-[中文文档 (README.zh-CN.md)](https://github.com/DcP1ace/agentcage/blob/main/README.zh-CN.md)
+[中文文档 (README.zh-CN.md)](https://github.com/DcP1ace/agentcage/blob/main/README.zh-CN.md) · [5-Minute Getting Started Guide](https://github.com/DcP1ace/agentcage/blob/main/docs/getting-started.md)
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/DcP1ace/agentcage/main/assets/demo.gif" alt="agentcage demo: .env cloaking, diff approval, and instant undo" width="820" />

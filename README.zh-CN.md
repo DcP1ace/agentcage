@@ -1,0 +1,104 @@
+# agentcage
+
+**用一条命令把任意 AI 编程工具或陌生脚本关进 Docker 沙盒——自动 `.env` 密钥隐身、人工 Diff 审批、随时一键 `agentcage undo` 撤回。**
+
+纯 Python 标准库实现，零第三方依赖，跨平台支持 **Windows / macOS / Linux**。
+
+[English Documentation (README.md)](README.md)
+
+---
+
+## 解决什么问题？
+
+越来越多开发者直接让 AI CLI（Claude Code、Codex、OpenClaw 等）在本地跑终端和改代码，但实际落地最常踩三个坑：
+
+1. **沙盒配置麻烦且跨平台易崩**：Windows 本地沙盒容易报错，手敲一长串 `docker run` 安全参数太繁琐；
+2. **密钥裸奔**：即使提示词叮嘱“不要读 `.env`”，进程仍然有物理权限读到真实 API Key、私钥和凭证文件；
+3. **改坏难撤回**：还没来得及 `git commit`，AI 一次批量修改把工作区改乱，缺少独立的一键 `/undo` 后悔药。
+
+`agentcage` 在你的真实项目和 AI 命令之间加一层透明安全外壳：
+
+```text
+  你的真实项目目录（全程不被容器直接触碰）
+         │
+         ├── 1. 复制到临时影子目录（.env 值替换成 __CAGED_SECRET_N__，私钥文件直接排除）
+         ▼
+  加固 Docker 容器（--rm · 默认断网 · 只读根文件系统 · 全清特权 · 内存/进程/超时上限）
+         │
+         ├── 2. 终端输出自动脱敏（防意外打印密钥）
+         ├── 3. 对比影子目录与真实目录差异（拦截容器内伪造的软链接与密钥篡改）
+         ▼
+  人工审查 Diff：[y]确认应用 / [N]丢弃 / [d]看逐行差异
+         │
+         ├── 4. 应用前自动备份快照至 .agentcage/snapshots/<id>/
+         ▼
+  同步回宿主机  <──── 随时 1 秒无损还原：`agentcage undo`
+```
+
+---
+
+## 快速开始
+
+### 安装（零依赖，1 秒装完）
+
+```bash
+git clone https://github.com/DcP1ace/agentcage.git
+cd agentcage
+pip install -e .
+```
+
+### 1. 检查沙盒环境
+
+```bash
+agentcage doctor
+```
+
+### 2. 体检当前目录（查出 AI 能偷看到的 `.env`、私钥与硬编码密钥）
+
+```bash
+agentcage audit .
+```
+
+### 3. 在安全笼子里运行命令
+
+```bash
+# 默认断网 + .env 自动脱敏 + 跑完人工确认才改真实文件
+agentcage run -- python3 refactor_script.py
+
+# 只预览改动，绝不写回宿主机
+agentcage run --dry-run --show-diff -- "echo hello > demo.txt"
+
+# 确需联网时显式放行网络
+agentcage run --allow-net --image python:3.12-slim -- python3 fetch.py
+```
+
+### 4. 查看快照历史与一键撤回
+
+```bash
+agentcage history
+agentcage undo
+```
+
+---
+
+## 常用命令速查
+
+| 命令 | 说明 |
+| :--- | :--- |
+| `agentcage run [参数] -- <命令>` | 在影子目录 + Docker 沙盒里运行命令，跑完展示 Diff 并由你审批 |
+| `agentcage undo [快照ID]` | 一键回滚最近一次（或指定）已应用的改动，恢复旧文件并删除新增文件 |
+| `agentcage history` | 列出所有已应用的运行记录与快照 ID |
+| `agentcage audit [目录]` | 扫描未忽略的 `.env`、私钥文件与源码中的硬编码密钥，给出安全评分 |
+| `agentcage doctor` | 检查 Docker 引擎状态与可用沙盒镜像 |
+
+---
+
+## 运行测试
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+## License
+
+MIT License — 详见 [LICENSE](LICENSE)。

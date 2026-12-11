@@ -36,7 +36,7 @@
          │
          ├── 4. 应用前自动备份快照至 .agentcage/snapshots/<id>/
          ▼
-  同步回宿主机  <──── 随时 1 秒无损还原：`agentcage undo`
+  同步回宿主机  <──── 从快照恢复：`agentcage undo`
 ```
 
 ---
@@ -70,11 +70,15 @@ agentcage audit .
 agentcage run -- python3 refactor_script.py
 
 # 只预览改动，绝不写回宿主机
-agentcage run --dry-run --show-diff -- "echo hello > demo.txt"
+agentcage run --dry-run --show-diff --shell -- "echo hello > demo.txt"
 
 # 确需联网时显式放行网络
 agentcage run --allow-net --image python:3.12-slim -- python3 fetch.py
 ```
+
+`--` 后的参数按原样传入容器。重定向、管道或组合命令使用 `--shell`，后面传入一条 shell 表达式。`--show-diff` 展示完整文本差异，二进制文件显示大小变化。
+
+`.env` 的单行值和带引号的多行值会被替换为占位符。遇到无法解析的文件时，整个文件会从影子目录排除。
 
 ### 4. 查看快照历史与一键撤回
 
@@ -82,6 +86,8 @@ agentcage run --allow-net --image python:3.12-slim -- python3 fetch.py
 agentcage history
 agentcage undo
 ```
+
+写回前会检查工作区冲突并登记恢复快照。写回中断后可以使用 `agentcage undo` 恢复。撤销时会检查相关文件是否有后续编辑。
 
 ---
 

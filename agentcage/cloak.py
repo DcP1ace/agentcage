@@ -78,7 +78,12 @@ SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("Private Key Block", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----")),
 ]
 
-ENV_LINE_RE = re.compile(r"^(\s*(?:export\s+)?)([A-Za-z_][A-Za-z0-9_]*)(\s*=\s*)(.*)$")
+ENV_ASSIGNMENT = re.compile(r"([ \t]*(?:export[ \t]+)?)([A-Za-z_][A-Za-z0-9_]*)([ \t]*=[ \t]*)")
+ENV_QUOTED_VALUE = {
+    '"': re.compile(r'"([^"\\]*(?:\\[\s\S][^"\\]*)*)"'),
+    "'": re.compile(r"'([^'\\]*(?:\\[\s\S][^'\\]*)*)'"),
+}
+ENV_INLINE_COMMENT = re.compile(r"[ \t]#")
 
 
 @dataclass
@@ -118,33 +123,53 @@ def cloak_env_content(content: str, start_index: int = 1) -> tuple[str, list[str
     real_secrets: list[str] = []
     counter = start_index
 
-    content = content.lstrip("\ufeff")
-    for raw_line in content.splitlines():
-        stripped = raw_line.strip()
-        if not stripped or stripped.startswith("#"):
-            out_lines.append(raw_line)
-            continue
-        match = ENV_LINE_RE.match(raw_line)
-        if not match:
-            out_lines.append(raw_line)
-            continue
-        prefix, key, eq, raw_val = match.groups()
-        val_clean = raw_val.strip()
-        # Strip inline comment if unquoted
-        if val_clean and val_clean[0] not in ('"', "'") and " #" in val_clean:
-            val_clean = val_clean.split(" #", 1)[0].strip()
-        unquoted = val_clean.strip('"').strip("'")
-        if not unquoted:
-            out_lines.append(raw_line)
-            continue
-        if len(unquoted) >= 6:
-            real_secrets.append(unquoted)
-        placeholder = f"__CAGED_SECRET_{counter}__"
-        counter += 1
-        out_lines.append(f"{prefix}{key}{eq}{placeholder}")
+    content = content.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+    if "\x00" in content:
+        raise ValueError("Invalid dotenv text")
 
-    trailing = "\n" if content.endswith("\n") else ""
-    return "\n".join(out_lines) + trailing, real_secrets, counter
+    position = 0
+    while position < len(content):
+        line_end = content.find("\n", position)
+        if line_end == -1:
+            line_end = len(content)
+        line = content[position:line_end]
+        if not line.strip() or line.lstrip().startswith("#"):
+            masked = line
+        else:
+            match = ENV_ASSIGNMENT.match(content, position)
+            if match is None:
+                raise ValueError("Unsupported dotenv assignment")
+            prefix, key, equals = match.groups()
+            value_start = match.end()
+            quote = content[value_start:value_start + 1]
+            if quote in ENV_QUOTED_VALUE:
+                value_match = ENV_QUOTED_VALUE[quote].match(content, value_start)
+                if value_match is None:
+                    raise ValueError("Unterminated quoted dotenv value")
+                line_end = content.find("\n", value_match.end())
+                if line_end == -1:
+                    line_end = len(content)
+                suffix = content[value_match.end():line_end].strip()
+                if suffix and not suffix.startswith("#"):
+                    raise ValueError("Unsupported suffix on quoted dotenv value")
+                value = value_match.group(1)
+            else:
+                raw_value = content[value_start:line_end]
+                value = "" if raw_value.startswith("#") else ENV_INLINE_COMMENT.split(raw_value, 1)[0].strip()
+                if value.endswith("\\"):
+                    raise ValueError("Unsupported dotenv continuation")
+            masked = f"{prefix}{key}{equals}"
+            if value:
+                if len(value) >= 6:
+                    real_secrets.append(value)
+                masked += f"__CAGED_SECRET_{counter}__"
+                counter += 1
+        out_lines.append(masked)
+        if line_end < len(content):
+            out_lines.append("\n")
+        position = line_end + 1
+
+    return "".join(out_lines), real_secrets, counter
 
 
 def redact_output(text: str, known_secrets: list[str] | None = None) -> tuple[str, int]:

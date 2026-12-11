@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shlex
 import shutil
 import sys
 from pathlib import Path
@@ -171,7 +172,12 @@ def cmd_history(args: argparse.Namespace) -> int:
 
     print(S.bold(f"agentcage history — {root} ({len(entries)} snapshot(s))"))
     for entry in reversed(entries[-20:]):
-        state_lbl = S.dim("[undone]") if entry.get("undone") else S.green("[active]")
+        if entry.get("undone"):
+            state_lbl = S.dim("[undone]")
+        elif entry.get("status") == "pending":
+            state_lbl = S.yellow("[pending recovery]")
+        else:
+            state_lbl = S.green("[active]")
         counts = f"+{len(entry.get('added', []))} ~{len(entry.get('modified', []))} -{len(entry.get('deleted', []))}"
         print(f"  {S.cyan(entry['id'])}  {state_lbl}  {counts}  $ {entry.get('command', '')}")
     return 0
@@ -211,7 +217,11 @@ def cmd_run(args: argparse.Namespace) -> int:
     if not raw_cmd:
         print(S.red("Missing command. Example: agentcage run -- python3 script.py"), file=sys.stderr)
         return 2
-    cmd_str = " ".join(raw_cmd)
+    if args.shell and len(raw_cmd) != 1:
+        print(S.red("--shell requires one shell expression after --."), file=sys.stderr)
+        return 2
+    command = raw_cmd[0] if args.shell else raw_cmd
+    cmd_str = raw_cmd[0] if args.shell else shlex.join(raw_cmd)
 
     docker_info = inspect_docker()
     if not docker_info["ok"]:
@@ -229,14 +239,14 @@ def cmd_run(args: argparse.Namespace) -> int:
             S.dim(
                 f"[agentcage] staged {len(baseline_hashes)} files | "
                 f"cloaked {len(cloak_report.cloaked_env_files)} .env | "
-                f"omitted {len(cloak_report.excluded_secret_files)} key files | "
+                f"omitted {len(cloak_report.excluded_secret_files)} secret files | "
                 f"net: {net_label}"
             )
         )
 
         result = run_in_docker_cage(
             shadow_dir=shadow_dir,
-            command=cmd_str,
+            command=command,
             image=args.image,
             allow_net=args.allow_net,
             memory=args.memory,
@@ -300,7 +310,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         print(
             S.green(
                 f"[agentcage] applied changes. Snapshot saved: {manifest['id']} "
-                "(run `agentcage undo` to roll back anytime)"
+            "(run `agentcage undo` to restore)"
             )
         )
         return result.exit_code
@@ -328,6 +338,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--pids-limit", type=int, default=128, help="Max container processes (default: 128)")
     p_run.add_argument("--timeout", type=int, default=120, help="Hard timeout in seconds (default: 120)")
     p_run.add_argument("--no-cloak", action="store_true", help="Disable automatic .env and secret file cloaking")
+    p_run.add_argument("--shell", action="store_true", help="Run one shell expression after -- using sh -c")
     p_run.add_argument("--show-diff", action="store_true", help="Print full unified diff before prompting")
     p_run.add_argument("-y", "--yes", action="store_true", help="Auto-apply changes without interactive prompt")
     p_run.add_argument("--dry-run", action="store_true", help="Preview changes without modifying host files")
@@ -364,4 +375,8 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    return int(args.func(args))
+    try:
+        return int(args.func(args))
+    except (OSError, ValueError) as exc:
+        print(S.red(f"agentcage {args.subcommand}: {exc}"), file=sys.stderr)
+        return 1

@@ -74,15 +74,17 @@ agentcage audit .
 agentcage run -- python3 refactor_script.py
 
 # Preview changes without touching the host (--dry-run)
-agentcage run --dry-run --show-diff -- "sh -c 'echo hello > demo.txt'"
+agentcage run --dry-run --show-diff --shell -- "echo hello > demo.txt"
 
 # Allow outbound network explicitly when installing packages or calling APIs
 agentcage run --allow-net --image python:3.12-slim -- python3 fetch_data.py
 ```
 
+Commands after `--` preserve their argument boundaries. Pass `--shell` for a single shell expression that uses redirects, pipes, or command chaining.
+
 ### 4. Instant rollback (`undo`) & audit trail (`history`)
 
-Every time you approve changes, `agentcage` writes a lightweight pre-change snapshot to `.agentcage/snapshots/`. Roll back in milliseconds—even without Git:
+Once you approve changes, `agentcage` checks for workspace conflicts and records a recoverable snapshot in `.agentcage/snapshots/` before writing files. Use `undo` to restore the snapshot even when writeback is interrupted. Undo checks for newer edits before restoring files.
 
 ```bash
 agentcage history
@@ -94,8 +96,8 @@ agentcage undo
 ## Example Session
 
 ```text
-$ agentcage run --show-diff -- "cat .env && echo 'v2' > app.py && echo 'new' > helper.py"
-[agentcage] staged 4 files | cloaked 1 .env | omitted 1 key files | net: offline (--network none)
+$ agentcage run --show-diff --shell -- "cat .env && echo 'v2' > app.py && echo 'new' > helper.py"
+[agentcage] staged 4 files | cloaked 1 .env | omitted 1 secret files | net: offline (--network none)
 OPENAI_API_KEY=__CAGED_SECRET_1__
 DATABASE_URL=__CAGED_SECRET_2__
 [agentcage] container destroyed | image: python:3.12-slim | exit 0 (462 ms)
@@ -105,10 +107,10 @@ Workspace changes: +1 added, ~1 modified, -0 deleted
   ~ app.py
 
 Apply changes to real workspace? [y]es / [N]o / [d]iff: y
-[agentcage] applied changes. Snapshot saved: 20261211-090512-1234 (run `agentcage undo` to roll back anytime)
+[agentcage] applied changes. Snapshot saved: 20261211-090512-001234 (run `agentcage undo` to restore)
 
 $ agentcage undo
-Rolled back snapshot 20261211-090512-1234
+Rolled back snapshot 20261211-090512-001234
   Restored files: 1
     ~ app.py
   Removed added:  1
@@ -135,10 +137,10 @@ Rolled back snapshot 20261211-090512-1234
 
 What `agentcage` enforces by default:
 - **No direct host mount**: Only a temporary shadow copy is mounted into Docker; your real directory is never written to until you type `y`.
-- **Secret cloaking**: `.env` and `.env.*` (excluding `.env.example` / `.env.sample`) have their values replaced by `__CAGED_SECRET_N__`. Private keys (`*.pem`, `*.key`, `id_rsa*`, `*credentials*.json`) are excluded from the shadow directory completely.
+- **Secret cloaking** replaces single-line and quoted multiline values in `.env` and `.env.*` with placeholders. Files with unsupported dotenv syntax and known private-key files are omitted from the shadow directory. Template filenames such as `.env.example` are copied as-is.
 - **Output redaction**: Any cloaked secret values or standard API key patterns (`sk-...`, `AIza...`, `ghp_...`, `AKIA...`) echoed to stdout/stderr are replaced with `[REDACTED_BY_AGENTCAGE]`.
 - **Container hardening**: `--rm`, `--read-only` rootfs, `--tmpfs /tmp:rw,noexec,nosuid,size=64m`, `--network none`, `--cap-drop ALL`, `--security-opt no-new-privileges`, `--memory`, `--cpus`, `--pids-limit`, and hard timeout killing (`docker rm -f`).
-- **Sync-back defense**: Symlinks created inside the cage and writes to protected secret paths are explicitly blocked and never copied back to the host.
+- **Sync-back defense** blocks links and Windows reparse points on affected paths, changes to protected secret paths, and conflicts with newer host edits. Use `--show-diff` to see the full text patch. Binary changes display their size.
 
 What `agentcage` is **not**:
 - It relies on Docker container isolation (shared Linux kernel on Linux, WSL2/VM on Windows/macOS). For adversarial multi-tenant workloads requiring hardware VM isolation, pair it with a Firecracker/Kata runtime or dedicated VM.

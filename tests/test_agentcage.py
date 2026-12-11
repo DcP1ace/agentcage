@@ -2,12 +2,19 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
+import stat
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
+from agentcage import workspace
 from agentcage.cloak import audit_workspace, cloak_env_content, redact_output
 from agentcage.docker_runner import inspect_docker, run_in_docker_cage
 from agentcage.workspace import (
@@ -51,6 +58,12 @@ class TestSecretCloaking(unittest.TestCase):
         self.assertNotIn("my_custom_token_987654", cleaned)
         self.assertNotIn(fake_key, cleaned)
         self.assertGreaterEqual(hits, 2)
+
+    def test_cloak_env_masks_multiline_values(self):
+        raw = 'CERT="first line\n# second line\nthird line"\nTOKEN=next-value\n'
+        cloaked, secrets, _ = cloak_env_content(raw)
+        self.assertEqual(cloaked, "CERT=__CAGED_SECRET_1__\nTOKEN=__CAGED_SECRET_2__\n")
+        self.assertEqual(secrets, ["first line\n# second line\nthird line", "next-value"])
 
 
 class TestShadowWorkspaceAndUndo(unittest.TestCase):
@@ -134,15 +147,106 @@ class TestShadowWorkspaceAndUndo(unittest.TestCase):
         self.assertEqual(len(report["inline_secret_leaks"]), 1)
         self.assertLess(report["score"], 50)
 
+    def test_unparseable_env_files_are_omitted(self):
+        (self.host_dir / ".env.invalid").write_text('TOKEN="unfinished\n', encoding="utf-8")
+        (self.host_dir / ".env.encoding").write_bytes(bytes([0xFF]))
+        self.shadow_dir, report, _ = stage_workspace(self.host_dir)
+        self.assertEqual(
+            set(report.excluded_secret_files), {".env.invalid", ".env.encoding", "private.pem"},
+        )
+        self.assertFalse((self.shadow_dir / ".env.invalid").exists())
+        self.assertFalse((self.shadow_dir / ".env.encoding").exists())
+
+    def test_conflict_with_file_omitted_from_staging(self):
+        (self.host_dir / "large.txt").write_bytes(b"x" * 65)
+        self.shadow_dir, report, baseline = stage_workspace(self.host_dir, max_file_bytes=64)
+        (self.shadow_dir / "large.txt").write_text("replacement", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "Workspace conflict"):
+            compute_workspace_diff(self.host_dir, self.shadow_dir, report, baseline)
+        self.assertEqual((self.host_dir / "large.txt").read_bytes(), b"x" * 65)
+
+    def test_changes_after_preview_stop_the_entire_writeback(self):
+        self.shadow_dir, report, baseline = stage_workspace(self.host_dir)
+        (self.shadow_dir / "app.py").write_text("print('from cage')\n", encoding="utf-8")
+        (self.shadow_dir / "new.txt").write_text("from cage\n", encoding="utf-8")
+        diff = compute_workspace_diff(self.host_dir, self.shadow_dir, report, baseline)
+        (self.host_dir / "new.txt").write_text("from editor\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "Workspace conflict"):
+            apply_changes(self.host_dir, self.shadow_dir, diff, "write")
+        self.assertEqual((self.host_dir / "app.py").read_text(encoding="utf-8"), "print('v1')\n")
+        self.assertEqual((self.host_dir / "new.txt").read_text(encoding="utf-8"), "from editor\n")
+        self.assertEqual(load_history(self.host_dir), [])
+
+    def test_unfinished_snapshot_can_be_undone(self):
+        self.shadow_dir, report, baseline = stage_workspace(self.host_dir)
+        (self.shadow_dir / "app.py").write_text("v2\n", encoding="utf-8")
+        (self.shadow_dir / "keep.txt").write_text("new\n", encoding="utf-8")
+        diff = compute_workspace_diff(self.host_dir, self.shadow_dir, report, baseline)
+        copy_file = workspace._copy_into_workspace
+
+        def interrupted_copy(src, host_root, rel_path, before, after):
+            if rel_path == "keep.txt":
+                raise OSError("simulated write failure")
+            return copy_file(src, host_root, rel_path, before, after)
+
+        with patch.object(workspace, "_copy_into_workspace", side_effect=interrupted_copy):
+            with self.assertRaisesRegex(ValueError, "requires recovery"):
+                apply_changes(self.host_dir, self.shadow_dir, diff, "write")
+        self.assertEqual(load_history(self.host_dir)[0]["status"], "pending")
+        self.assertEqual((self.host_dir / "app.py").read_text(encoding="utf-8"), "v2\n")
+        undo_snapshot(self.host_dir)
+        self.assertEqual((self.host_dir / "app.py").read_text(encoding="utf-8"), "print('v1')\n")
+        self.assertEqual((self.host_dir / "keep.txt").read_text(encoding="utf-8"), "original\n")
+        self.assertTrue(load_history(self.host_dir)[0]["undone"])
+
+    def test_undo_preserves_newer_user_edits(self):
+        self.shadow_dir, report, baseline = stage_workspace(self.host_dir)
+        (self.shadow_dir / "app.py").write_text("v2\n", encoding="utf-8")
+        diff = compute_workspace_diff(self.host_dir, self.shadow_dir, report, baseline)
+        apply_changes(self.host_dir, self.shadow_dir, diff, "write")
+        edited = self.host_dir / "app.py"
+        edited.write_text("from editor\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "changed after snapshot"):
+            undo_snapshot(self.host_dir)
+        self.assertEqual(edited.read_text(encoding="utf-8"), "from editor\n")
+
+    def test_undo_supports_legacy_snapshots(self):
+        snap_id = "20261211-090512-1234"
+        state = self.host_dir / ".agentcage"
+        backup = state / "snapshots" / snap_id / "backup"
+        backup.mkdir(parents=True)
+        (backup / "app.py").write_text("legacy original\n", encoding="utf-8")
+        entry = {"id": snap_id, "modified": ["app.py"], "added": [], "deleted": [], "undone": False}
+        (state / "history.json").write_text(json.dumps([entry]), encoding="utf-8")
+        alternate_root = self.host_dir / ".." / self.host_dir.name
+        self.assertEqual(load_history(alternate_root), [entry])
+        undo_snapshot(self.host_dir)
+        self.assertEqual((self.host_dir / "app.py").read_text(encoding="utf-8"), "legacy original\n")
+
+    def test_large_text_patch_keeps_its_last_line(self):
+        self.shadow_dir, report, baseline = stage_workspace(self.host_dir)
+        (self.shadow_dir / "large.txt").write_text("".join(f"line {i}\n" for i in range(150)), encoding="utf-8")
+        diff = compute_workspace_diff(self.host_dir, self.shadow_dir, report, baseline)
+        self.assertEqual(diff.added[0].diff_lines[-1].replace(r"\r", ""), "+line 149")
+
+    def test_reparse_point_is_rejected_during_path_validation(self):
+        reparse = SimpleNamespace(
+            st_mode=stat.S_IFDIR, st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT,
+        )
+        with patch.object(workspace, "_lstat", return_value=reparse):
+            with self.assertRaisesRegex(ValueError, "Link blocked"):
+                workspace._workspace_file(self.host_dir, "nested/file.txt")
+
 
 class TestLiveDockerCage(unittest.TestCase):
-    def test_docker_cage_enforces_offline_readonly_and_cloaking(self):
+    def setUp(self):
         if os.environ.get("AGENTCAGE_SKIP_DOCKER_TESTS") == "1":
             self.skipTest("Skipped by AGENTCAGE_SKIP_DOCKER_TESTS=1")
         docker_info = inspect_docker()
         if not docker_info["ok"]:
             self.skipTest(f"Docker not running: {docker_info['error']}")
 
+    def test_docker_cage_enforces_offline_readonly_and_cloaking(self):
         host_dir = Path(tempfile.mkdtemp(prefix="agentcage_live_"))
         shadow_dir = None
         try:
@@ -180,6 +284,25 @@ class TestLiveDockerCage(unittest.TestCase):
             shutil.rmtree(host_dir, ignore_errors=True)
             if shadow_dir and shadow_dir.exists():
                 shutil.rmtree(shadow_dir, ignore_errors=True)
+
+    def test_cli_arguments_and_shell_approval(self):
+        with tempfile.TemporaryDirectory(prefix="agentcage_cli_") as directory:
+            cli = [sys.executable, "-m", "agentcage", "run", "--cwd", directory]
+            direct = subprocess.run(
+                [*cli, "--", "echo", "two  spaces", ""],
+                capture_output=True, encoding="utf-8", timeout=40,
+            )
+            self.assertEqual(direct.returncode, 0, direct.stderr)
+            self.assertIn("\ntwo  spaces \n", direct.stdout)
+
+            shell = subprocess.run(
+                [*cli, "--shell", "--", "echo hello > note.txt"],
+                input="d\ny\n", capture_output=True, encoding="utf-8", timeout=40,
+            )
+            self.assertEqual(shell.returncode, 0, shell.stderr)
+            self.assertIn("Snapshot saved", shell.stdout)
+            self.assertIn("+hello", shell.stdout)
+            self.assertEqual((Path(directory) / "note.txt").read_text(encoding="utf-8"), "hello\n")
 
 
 if __name__ == "__main__":

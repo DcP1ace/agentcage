@@ -25,7 +25,7 @@ from pathlib import Path
 
 from agentcage import __version__
 from agentcage.cloak import audit_workspace, redact_output
-from agentcage.config import init_project_config, load_project_config
+from agentcage.config import CageConfig, init_project_config, load_project_config
 from agentcage.docker_runner import inspect_docker, run_in_docker_cage
 from agentcage.workspace import (
     FileChange,
@@ -71,18 +71,34 @@ class Style:
 S = Style()
 
 
-def _print_file_patch(rel_path: str, kind: str, diff_lines: list[str]) -> None:
-    print(f"\n{S.bold('--- ' + rel_path + ' (' + kind + ') ---')}")
+def _escape_controls(text: str, *, multiline: bool = False) -> str:
+    return "".join(
+        ch if ch.isprintable() or (multiline and ch in "\n\t") else ascii(ch)[1:-1]
+        for ch in text
+    )
+
+
+def _display_text(text: str, secrets: list[str] | None = None) -> str:
+    return _escape_controls(redact_output(text, secrets)[0])
+
+
+def _print_file_patch(
+    rel_path: str, kind: str, diff_lines: list[str], secrets: list[str] | None = None,
+) -> None:
+    print(f"\n{S.bold('--- ' + _display_text(rel_path, secrets) + ' (' + kind + ') ---')}")
     for line in diff_lines:
+        display = _display_text(line, secrets)
         if line.startswith("+") and not line.startswith("+++"):
-            print(S.green(line))
+            print(S.green(display))
         elif line.startswith("-") and not line.startswith("---"):
-            print(S.red(line))
+            print(S.red(display))
         else:
-            print(S.dim(line))
+            print(S.dim(display))
 
 
-def _print_diff_summary(diff: WorkspaceDiff, show_patch: bool = False) -> None:
+def _print_diff_summary(
+    diff: WorkspaceDiff, show_patch: bool = False, secrets: list[str] | None = None,
+) -> None:
     print(
         S.bold(
             f"\nWorkspace changes: +{len(diff.added)} added, "
@@ -90,33 +106,33 @@ def _print_diff_summary(diff: WorkspaceDiff, show_patch: bool = False) -> None:
         )
     )
     for ch in diff.added:
-        print(f"  {S.green('+ ' + ch.rel_path)}")
+        print(f"  {S.green('+ ' + _display_text(ch.rel_path, secrets))}")
     for ch in diff.modified:
-        print(f"  {S.yellow('~ ' + ch.rel_path)}")
+        print(f"  {S.yellow('~ ' + _display_text(ch.rel_path, secrets))}")
     for ch in diff.deleted:
-        print(f"  {S.red('- ' + ch.rel_path)}")
+        print(f"  {S.red('- ' + _display_text(ch.rel_path, secrets))}")
 
     if diff.blocked_symlinks:
         print(S.red(f"\n  [blocked] Ignored {len(diff.blocked_symlinks)} symlink(s) created inside cage:"))
         for p in diff.blocked_symlinks:
-            print(f"    ! {p}")
+            print(f"    ! {_display_text(p, secrets)}")
 
     if diff.blocked_secret_writes:
         print(S.yellow(f"\n  [protected] Ignored {len(diff.blocked_secret_writes)} secret file write(s):"))
         for p in diff.blocked_secret_writes:
-            print(f"    ! {p}")
+            print(f"    ! {_display_text(p, secrets)}")
 
     if diff.blocked_scope_writes:
         print(S.yellow(f"\n  [scope] Ignored {len(diff.blocked_scope_writes)} out-of-scope write(s) (outside --allow-write):"))
         for p in diff.blocked_scope_writes:
-            print(f"    ! {p}")
+            print(f"    ! {_display_text(p, secrets)}")
 
     if show_patch:
         for ch in diff.all_changes:
-            _print_file_patch(ch.rel_path, ch.kind, ch.diff_lines)
+            _print_file_patch(ch.rel_path, ch.kind, ch.diff_lines, secrets)
 
 
-def _select_changes_interactively(diff: WorkspaceDiff) -> WorkspaceDiff:
+def _select_changes_interactively(diff: WorkspaceDiff, secrets: list[str] | None = None) -> WorkspaceDiff:
     """Prompt file by file so the user can cherry-pick which changes to apply."""
     changes: list[FileChange] = diff.all_changes
     total = len(changes)
@@ -129,19 +145,20 @@ def _select_changes_interactively(diff: WorkspaceDiff) -> WorkspaceDiff:
         while True:
             try:
                 ans = input(
-                    f"  [{idx}/{total}] {sym} {ch.rel_path} — apply? [y]es / [N]o / [d]iff / [a]ll / [q]uit: "
+                    f"  [{idx}/{total}] {sym} {_display_text(ch.rel_path, secrets)} "
+                    "— apply? [y]es / [N]o / [d]iff / [a]ll / [q]uit without applying: "
                 ).strip().lower()
             except EOFError:
                 ans = "q"
             if ans in ("d", "diff"):
-                _print_file_patch(ch.rel_path, ch.kind, ch.diff_lines)
+                _print_file_patch(ch.rel_path, ch.kind, ch.diff_lines, secrets)
                 continue
             if ans in ("a", "all"):
                 for rem in changes[idx - 1:]:
                     selected.add(rem.rel_path)
                 return filter_workspace_diff(diff, selected)
             if ans in ("q", "quit"):
-                return filter_workspace_diff(diff, selected)
+                return filter_workspace_diff(diff, set())
             if ans in ("y", "yes"):
                 selected.add(ch.rel_path)
             break
@@ -271,7 +288,7 @@ def cmd_show(args: argparse.Namespace) -> int:
     print(S.bold(f"Snapshot {info['id']} ") + status_str)
     if info["timestamp"]:
         print(f"  Time:    {info['timestamp']}")
-    print(f"  Command: $ {info['command']}")
+    print(f"  Command: $ {_display_text(str(info['command']))}")
     print(
         f"  Changes: +{len(info['added'])} added, "
         f"~{len(info['modified'])} modified, -{len(info['deleted'])} deleted"
@@ -279,7 +296,7 @@ def cmd_show(args: argparse.Namespace) -> int:
     for f in info["files"]:
         sym = S.green("+") if f["kind"] == "added" else S.yellow("~") if f["kind"] == "modified" else S.red("-")
         drift_tag = S.yellow(" [modified on host since snapshot]") if f["drifted"] else ""
-        print(f"    {sym} {f['rel_path']}{drift_tag}")
+        print(f"    {sym} {_display_text(f['rel_path'])}{drift_tag}")
 
     if status == "undone":
         print(S.dim("\n(Snapshot has already been rolled back; patch omitted.)"))
@@ -339,7 +356,8 @@ def cmd_history(args: argparse.Namespace) -> int:
         else:
             state_lbl = S.green("[active]")
         counts = f"+{len(entry.get('added', []))} ~{len(entry.get('modified', []))} -{len(entry.get('deleted', []))}"
-        print(f"  {S.cyan(entry['id'])}  {state_lbl}  {counts}  $ {entry.get('command', '')}")
+        command = _display_text(str(entry.get("command", "")))
+        print(f"  {S.cyan(entry['id'])}  {state_lbl}  {counts}  $ {command}")
     return 0
 
 
@@ -355,19 +373,19 @@ def cmd_undo(args: argparse.Namespace) -> int:
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0
 
-    print(S.green(f"Rolled back snapshot {res['id']} ($ {res['command']})"))
+    print(S.green(f"Rolled back snapshot {res['id']} ($ {_display_text(str(res['command']))})"))
     print(f"  Restored files: {len(res['restored'])}")
     for p in res["restored"]:
-        print(f"    ~ {p}")
+        print(f"    ~ {_display_text(p)}")
     print(f"  Removed added:  {len(res['removed'])}")
     for p in res["removed"]:
-        print(f"    - {p}")
+        print(f"    - {_display_text(p)}")
     return 0
 
 
 def cmd_run(args: argparse.Namespace) -> int:
     host_root = Path(args.cwd).resolve()
-    if not host_root.exists():
+    if not host_root.is_dir():
         print(S.red(f"Workspace directory not found: {host_root}"), file=sys.stderr)
         return 1
 
@@ -384,13 +402,26 @@ def cmd_run(args: argparse.Namespace) -> int:
     cmd_str = raw_cmd[0] if args.shell else shlex.join(raw_cmd)
 
     cfg = load_project_config(host_root)
-    image = args.image if args.image is not None else cfg.image
-    allow_net = cfg.allow_net if args.allow_net is None else bool(args.allow_net)
-    memory = args.memory if args.memory is not None else cfg.memory
-    cpus = args.cpus if args.cpus is not None else cfg.cpus
-    pids_limit = args.pids_limit if args.pids_limit is not None else cfg.pids_limit
-    timeout = args.timeout if args.timeout is not None else cfg.timeout
-    pass_env_names = list(cfg.pass_env) + list(args.pass_env)
+    defaults = CageConfig()
+    execution = cfg if args.trust_config else defaults
+    if not args.trust_config and (
+        cfg.image not in (None, "python:3.12-slim")
+        or cfg.allow_net or cfg.pass_env
+        or (cfg.memory, cfg.cpus, cfg.pids_limit, cfg.timeout)
+        != (defaults.memory, defaults.cpus, defaults.pids_limit, defaults.timeout)
+    ):
+        print(
+            "[agentcage] Ignored execution settings in .agentcage.toml. "
+            "Use explicit flags or --trust-config after reviewing the file.",
+            file=sys.stderr,
+        )
+    image = args.image if args.image is not None else execution.image
+    allow_net = execution.allow_net if args.allow_net is None else args.allow_net
+    memory = args.memory if args.memory is not None else execution.memory
+    cpus = args.cpus if args.cpus is not None else execution.cpus
+    pids_limit = args.pids_limit if args.pids_limit is not None else execution.pids_limit
+    timeout = args.timeout if args.timeout is not None else execution.timeout
+    pass_env_names = execution.pass_env + args.pass_env
     allow_write = list(args.allow_write) if args.allow_write else list(cfg.allow_write)
     extra_exclude = list(cfg.extra_exclude)
 
@@ -411,7 +442,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         )
         net_label = "allowed" if allow_net else "offline (--network none)"
         env_label = f" | pass-env: {', '.join(passed_env.keys())}" if passed_env else ""
-        scope_label = f" | write-scope: {', '.join(allow_write)}" if allow_write else ""
+        scope_label = f" | write-scope: {_display_text(', '.join(allow_write))}" if allow_write else ""
         cfg_label = " | config: .agentcage.toml" if cfg.source_path is not None else ""
         print(
             S.dim(
@@ -422,10 +453,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             )
         )
 
-        redaction_secrets = list(cloak_report.masked_values)
-        for val in passed_env.values():
-            if len(val) >= 6:
-                redaction_secrets.append(val)
+        redaction_secrets = cloak_report.masked_values + list(passed_env.values())
 
         stream_lock = threading.Lock()
         stream_state = {"redacts": 0, "out_ended_nl": True, "err_ended_nl": True}
@@ -434,7 +462,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             cleaned, hits = redact_output(line, redaction_secrets)
             with stream_lock:
                 stream_state["redacts"] += hits
-                sys.stdout.write(cleaned)
+                sys.stdout.write(_escape_controls(cleaned, multiline=True))
                 sys.stdout.flush()
                 stream_state["out_ended_nl"] = cleaned.endswith("\n")
 
@@ -442,7 +470,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             cleaned, hits = redact_output(line, redaction_secrets)
             with stream_lock:
                 stream_state["redacts"] += hits
-                sys.stderr.write(cleaned)
+                sys.stderr.write(_escape_controls(cleaned, multiline=True))
                 sys.stderr.flush()
                 stream_state["err_ended_nl"] = cleaned.endswith("\n")
 
@@ -467,7 +495,8 @@ def cmd_run(args: argparse.Namespace) -> int:
             sys.stderr.write("\n")
             sys.stderr.flush()
         if result.timed_out:
-            sys.stderr.write(f"agentcage: command timed out after {timeout}s and container was killed.\n")
+            cleanup = "container stopped" if result.cleanup_confirmed else "container cleanup could not be confirmed"
+            sys.stderr.write(f"agentcage: command timed out after {timeout}s; {cleanup}.\n")
             sys.stderr.flush()
 
         total_redacts = stream_state["redacts"]
@@ -475,7 +504,11 @@ def cmd_run(args: argparse.Namespace) -> int:
             print(S.yellow(f"[agentcage] redacted {total_redacts} secret occurrence(s) from output."))
 
         status_txt = S.green(f"exit 0 ({result.elapsed_ms} ms)") if result.ok else S.red(f"exit {result.exit_code} ({result.elapsed_ms} ms)")
-        print(S.dim(f"[agentcage] container destroyed | image: {result.image} | {status_txt}"))
+        print(S.dim(f"[agentcage] run finished | image: {_display_text(result.image)} | {status_txt}"))
+
+        if result.timed_out or (args.yes and not args.dry_run and not result.ok):
+            print(S.yellow("[agentcage] Discarded shadow changes after an unsuccessful run."))
+            return result.exit_code
 
         diff = compute_workspace_diff(
             host_root,
@@ -487,11 +520,11 @@ def cmd_run(args: argparse.Namespace) -> int:
         )
         if diff.is_empty:
             if diff.blocked_symlinks or diff.blocked_secret_writes or diff.blocked_scope_writes:
-                _print_diff_summary(diff, show_patch=False)
+                _print_diff_summary(diff, secrets=redaction_secrets)
             print(S.dim("[agentcage] no workspace file changes."))
             return result.exit_code
 
-        _print_diff_summary(diff, show_patch=args.show_diff)
+        _print_diff_summary(diff, show_patch=args.show_diff, secrets=redaction_secrets)
 
         if args.dry_run:
             print(S.yellow("\n[agentcage] --dry-run enabled: real workspace left untouched."))
@@ -507,10 +540,10 @@ def cmd_run(args: argparse.Namespace) -> int:
                 except EOFError:
                     choice = "n"
                 if choice in ("d", "diff"):
-                    _print_diff_summary(diff, show_patch=True)
+                    _print_diff_summary(diff, show_patch=True, secrets=redaction_secrets)
                     continue
                 if choice in ("s", "select"):
-                    diff = _select_changes_interactively(diff)
+                    diff = _select_changes_interactively(diff, redaction_secrets)
                     if diff.is_empty:
                         print(S.dim("[agentcage] no files selected. Real workspace untouched."))
                         return result.exit_code
@@ -523,7 +556,8 @@ def cmd_run(args: argparse.Namespace) -> int:
             print(S.dim("[agentcage] discarded shadow changes. Real workspace untouched."))
             return result.exit_code
 
-        manifest = apply_changes(host_root, shadow_dir, diff, command=cmd_str)
+        safe_command = redact_output(cmd_str, redaction_secrets)[0]
+        manifest = apply_changes(host_root, shadow_dir, diff, command=safe_command)
         print(
             S.green(
                 f"[agentcage] applied changes. Snapshot saved: {manifest['id']} "
@@ -548,7 +582,8 @@ def build_parser() -> argparse.ArgumentParser:
     # run
     p_run = sub.add_parser("run", help="Run a command inside an isolated shadow Docker cage")
     p_run.add_argument("--cwd", default=".", help="Workspace directory to stage (default: current directory)")
-    p_run.add_argument("--image", default=None, help="Docker image (overrides .agentcage.toml)")
+    p_run.add_argument("--trust-config", action="store_true", help="Allow .agentcage.toml to set image, network, environment, and resource limits")
+    p_run.add_argument("--image", default=None, help="Docker image (overrides a trusted .agentcage.toml)")
     net_grp = p_run.add_mutually_exclusive_group()
     net_grp.add_argument("--allow-net", dest="allow_net", action="store_true", default=None, help="Allow container network access (default: offline)")
     net_grp.add_argument("--offline", dest="allow_net", action="store_false", help="Force offline mode (--network none), overriding .agentcage.toml")
@@ -573,7 +608,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_run.add_argument("--shell", action="store_true", help="Run one shell expression after -- using sh -c")
     p_run.add_argument("--show-diff", action="store_true", help="Print full unified diff before prompting")
-    p_run.add_argument("-y", "--yes", action="store_true", help="Auto-apply changes without interactive prompt")
+    p_run.add_argument("-y", "--yes", action="store_true", help="Auto-apply changes after a successful run")
     p_run.add_argument("--dry-run", action="store_true", help="Preview changes without modifying host files")
     p_run.add_argument("command", nargs=argparse.REMAINDER, help="Command to run inside the cage (prefix with --)")
     p_run.set_defaults(func=cmd_run)
@@ -636,5 +671,5 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return int(args.func(args))
     except (OSError, ValueError) as exc:
-        print(S.red(f"agentcage {args.subcommand}: {exc}"), file=sys.stderr)
+        print(S.red(f"agentcage {args.subcommand}: {_display_text(str(exc))}"), file=sys.stderr)
         return 1

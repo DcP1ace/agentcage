@@ -14,10 +14,12 @@ from __future__ import annotations
 
 import os
 import subprocess
+import tempfile
 import threading
 import time
 import uuid
 from collections.abc import Callable, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -29,6 +31,8 @@ PREFERRED_IMAGES = (
     "openclaw-sandbox:bookworm-slim",
     "alpine:latest",
 )
+MAX_OUTPUT_LINE_BYTES = 256 * 1024
+MAX_CAPTURE_CHARS = 1024 * 1024
 
 
 @dataclass
@@ -41,6 +45,7 @@ class RunResult:
     image: str
     timed_out: bool = False
     network_enabled: bool = False
+    cleanup_confirmed: bool = True
 
 
 def inspect_docker() -> dict:
@@ -143,12 +148,26 @@ def _pump_stream(
 ) -> None:
     if pipe is None:
         return
+    remaining = MAX_CAPTURE_CHARS
     try:
-        for raw_line in iter(pipe.readline, b""):
-            text = raw_line.decode("utf-8", errors="replace")
-            chunks.append(text)
+        while raw_line := pipe.readline(MAX_OUTPUT_LINE_BYTES + 1):
+            if len(raw_line) > MAX_OUTPUT_LINE_BYTES:
+                while raw_line and not raw_line.endswith(b"\n"):
+                    raw_line = pipe.readline(MAX_OUTPUT_LINE_BYTES + 1)
+                text = "[agentcage: oversized output line omitted]\n"
+            else:
+                text = raw_line.decode("utf-8", errors="replace")
+            if remaining >= len(text):
+                chunks.append(text)
+                remaining -= len(text)
+            elif remaining >= 0:
+                chunks.append("[agentcage: additional captured output omitted]\n")
+                remaining = -1
             if callback is not None:
-                callback(text)
+                try:
+                    callback(text)
+                except (OSError, UnicodeError):
+                    callback = None
     finally:
         try:
             pipe.close()
@@ -189,18 +208,28 @@ def run_in_docker_cage(
     Execute `command` inside an ephemeral hardened Docker container mounted
     exclusively onto `shadow_dir` at `/work`.
 
-    - `pass_env` injects allowlisted env vars via `-e KEY` (never placing values
-      in argv; values are supplied through the subprocess environment).
+    - `pass_env` injects allowlisted values without changing Docker's own client
+      environment or placing values in argv.
     - `on_stdout_line` / `on_stderr_line` receive decoded lines as they stream.
     """
     args = ["sh", "-c", command] if isinstance(command, str) else list(command)
     if not args or not args[0]:
         raise ValueError("Missing container executable")
 
-    validated_env: dict[str, str] = {}
-    for key, val in (pass_env or {}).items():
+    inherited: list[str] = []
+    stored: list[str] = []
+    run_env = os.environ.copy()
+    for key, value in (pass_env or {}).items():
         validate_env_var_name(key)
-        validated_env[key] = val
+        if "\x00" in value:
+            raise ValueError(f"Cannot pass {key}: environment values cannot contain NUL")
+        env_key = key.upper() if os.name == "nt" else key
+        if run_env.get(env_key) == value:
+            inherited.append(key)
+        elif "\n" in value or "\r" in value:
+            raise ValueError(f"Export multiline variable {key} in the host environment before passing it")
+        else:
+            stored.append(f"{key}={value}\n")
 
     chosen_image = image or pick_default_image()
     container_name = f"agentcage-{uuid.uuid4().hex[:10]}"
@@ -238,7 +267,7 @@ def run_in_docker_cage(
         "--entrypoint",
         args[0],
     ]
-    for env_key in sorted(validated_env):
+    for env_key in sorted(inherited):
         docker_cmd.extend(["-e", env_key])
     # On POSIX hosts, run container as host UID:GID so non-root owns 0700 shadow_dir with --cap-drop ALL
     if hasattr(os, "getuid") and hasattr(os, "getgid"):
@@ -248,11 +277,45 @@ def run_in_docker_cage(
     if stdin_bytes is not None:
         docker_cmd.append("-i")
 
-    docker_cmd.extend(["--", chosen_image, *args[1:]])
+    with tempfile.TemporaryDirectory(prefix="agentcage_env_") if stored else nullcontext() as temporary:
+        if temporary is not None:
+            env_file = Path(temporary) / "container.env"
+            with env_file.open("x", encoding="utf-8", newline="\n") as handle:
+                handle.writelines(stored)
+            docker_cmd.extend(["--env-file", str(env_file)])
+        docker_cmd.extend(["--", chosen_image, *args[1:]])
+        return _execute_docker(
+            docker_cmd, run_env, container_name, chosen_image, allow_net, timeout_sec, stdin_bytes,
+            on_stdout_line, on_stderr_line,
+        )
 
-    run_env = os.environ.copy()
-    run_env.update(validated_env)
 
+def _stop_container(proc: subprocess.Popen, container_name: str, env: dict[str, str]) -> bool:
+    try:
+        proc.kill()
+        proc.wait(timeout=2)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    try:
+        removed = subprocess.run(
+            ["docker", "rm", "-f", container_name], capture_output=True, timeout=5, env=env,
+        )
+        return removed.returncode == 0 or b"No such container" in removed.stderr
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _execute_docker(
+    docker_cmd: list[str],
+    run_env: dict[str, str],
+    container_name: str,
+    chosen_image: str,
+    allow_net: bool,
+    timeout_sec: int,
+    stdin_bytes: bytes | None,
+    on_stdout_line: Callable[[str], None] | None,
+    on_stderr_line: Callable[[str], None] | None,
+) -> RunResult:
     started = time.perf_counter()
     proc = subprocess.Popen(
         docker_cmd,
@@ -291,19 +354,12 @@ def run_in_docker_cage(
             network_enabled=allow_net,
         )
     except subprocess.TimeoutExpired:
-        subprocess.run(["docker", "rm", "-f", container_name], capture_output=True, timeout=5)
-        try:
-            proc.kill()
-        except OSError:
-            pass
-        try:
-            proc.wait(timeout=2)
-        except subprocess.TimeoutExpired:
-            pass
+        cleanup_confirmed = _stop_container(proc, container_name, run_env)
         t_out.join(timeout=2.0)
         t_err.join(timeout=2.0)
         elapsed_ms = int((time.perf_counter() - started) * 1000)
-        timeout_msg = f"agentcage: command timed out after {timeout_sec}s and container was killed."
+        cleanup_status = "container stopped" if cleanup_confirmed else "container cleanup could not be confirmed"
+        timeout_msg = f"agentcage: command timed out after {timeout_sec}s; {cleanup_status}."
         existing_err = "".join(err_chunks)
         stderr_final = f"{existing_err}\n{timeout_msg}" if existing_err else timeout_msg
         return RunResult(
@@ -315,11 +371,8 @@ def run_in_docker_cage(
             image=chosen_image,
             timed_out=True,
             network_enabled=allow_net,
+            cleanup_confirmed=cleanup_confirmed,
         )
     except KeyboardInterrupt:
-        subprocess.run(["docker", "rm", "-f", container_name], capture_output=True, timeout=5)
-        try:
-            proc.kill()
-        except OSError:
-            pass
+        _stop_container(proc, container_name, run_env)
         raise

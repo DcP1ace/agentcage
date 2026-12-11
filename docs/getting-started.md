@@ -162,7 +162,7 @@ allow_write = ["src/**", "tests/**"]
 extra_exclude = ["config/secrets.yaml", "*.p8"]
 ```
 
-- CLI flags always override `.agentcage.toml` (pass `--offline` to force offline mode even when `allow_net = true`).
+- Review the file and pass `--trust-config` to use its execution settings. Explicit flags take precedence, including `--offline` for network access. An explicit `--pass-env` adds names for that run.
 - `extra_exclude` applies automatically to both `agentcage run` and `agentcage audit`.
 
 ### Wire `agentcage` into `pre-commit` or GitHub Actions

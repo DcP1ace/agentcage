@@ -253,6 +253,7 @@ def render_default_config(image: str = "python:3.12-slim") -> str:
     safe_image = image.replace('"', '\\"')
     return (
         "# agentcage project defaults — CLI flags always override values set here.\n"
+        "# Use agentcage run --trust-config to enable this file's execution settings.\n"
         "# Docs: https://github.com/DcP1ace/agentcage\n\n"
         f'image = "{safe_image}"\n'
         "allow_net = false\n"
@@ -260,7 +261,7 @@ def render_default_config(image: str = "python:3.12-slim") -> str:
         'cpus = "1.5"\n'
         "pids_limit = 128\n"
         "timeout = 120\n\n"
-        "# Allowlisted env var names injected via Docker `-e VAR` (values are still redacted from output)\n"
+        "# Allowlisted environment variable names for the container (values are redacted from output).\n"
         "pass_env = []\n\n"
         '# Optional write-scope globs (e.g. ["src/**", "tests/**"]); empty allows all non-secret files\n'
         "allow_write = []\n\n"

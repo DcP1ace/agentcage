@@ -164,7 +164,7 @@ allow_write = ["src/**", "tests/**"]
 extra_exclude = ["config/secrets.yaml", "*.p8"]
 ```
 
-- 命令行参数永远覆盖 `.agentcage.toml`（例如配置写了 `allow_net = true`，临时想断网加 `--offline` 即可）；
+- 审阅配置后使用 `--trust-config`，才能启用其中的执行设置。命令行的 `--offline` 等显式设置优先，`--pass-env` 可为本次运行追加变量名。
 - `extra_exclude` 自定义敏感文件规则会同时作用于 `agentcage run` 和 `agentcage audit`。
 
 ### 接入 `pre-commit` 或 GitHub Actions

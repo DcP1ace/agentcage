@@ -16,6 +16,8 @@ from __future__ import annotations
 import fnmatch
 import os
 import re
+import stat
+import subprocess
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -109,35 +111,32 @@ def is_env_secret_file(filename: str) -> bool:
 
 def is_excluded_secret_file(rel_posix: str, extra_globs: Sequence[str] | None = None) -> bool:
     name = Path(rel_posix).name.lower()
-    if name in SAFE_ENV_TEMPLATES:
-        return False
     parts = [p.lower() for p in Path(rel_posix).parts]
     if ".ssh" in parts or ".aws" in parts or ".gnupg" in parts:
         return True
-    if any(fnmatch.fnmatch(name, pat) for pat in EXCLUDED_SECRET_GLOBS):
+    if matches_extra_exclude(rel_posix, extra_globs):
         return True
-    if extra_globs:
-        rel_low = rel_posix.lower()
-        for raw_pat in extra_globs:
-            pat = raw_pat.strip().replace("\\", "/")
-            while pat.startswith("./"):
-                pat = pat[2:]
-            pat = pat.lstrip("/").lower()
-            if not pat:
-                continue
-            if "/" in pat:
-                if fnmatch.fnmatch(rel_low, pat):
-                    return True
-            elif fnmatch.fnmatch(name, pat) or fnmatch.fnmatch(rel_low, pat):
-                return True
+    return name not in SAFE_ENV_TEMPLATES and any(fnmatch.fnmatch(name, pat) for pat in EXCLUDED_SECRET_GLOBS)
+
+
+def matches_extra_exclude(rel_posix: str, extra_globs: Sequence[str] | None) -> bool:
+    rel = rel_posix.lower()
+    name = Path(rel_posix).name.lower()
+    for raw_pattern in extra_globs or ():
+        pattern = raw_pattern.strip().replace("\\", "/")
+        while pattern.startswith("./"):
+            pattern = pattern[2:]
+        pattern = pattern.lstrip("/").lower()
+        if pattern and (fnmatch.fnmatchcase(rel, pattern) or ("/" not in pattern and fnmatch.fnmatchcase(name, pattern))):
+            return True
     return False
 
 
 def validate_env_var_name(name: str) -> str:
     """Validate an allowlisted environment variable name (never accepts KEY=VALUE)."""
-    if not isinstance(name, str) or "=" in name or not ENV_NAME_RE.match(name):
+    if not isinstance(name, str) or not ENV_NAME_RE.fullmatch(name):
         raise ValueError(
-            f"Invalid environment variable name {name!r}. "
+            "Invalid environment variable name. "
             "Pass the variable name only (e.g. OPENAI_API_KEY), never KEY=VALUE."
         )
     return name
@@ -226,27 +225,22 @@ def expand_redaction_secrets(known_secrets: list[str] | None) -> list[str]:
     """Expand known secrets so line-by-line streaming also scrubs multiline secret segments."""
     expanded: set[str] = set()
     for secret in known_secrets or []:
-        if len(secret) >= 6:
+        if secret.strip("\r\n"):
             expanded.add(secret)
-        if "\n" in secret:
-            for segment in secret.splitlines():
-                part = segment.strip()
-                if len(part) >= 12:
-                    expanded.add(part)
-    return sorted(expanded, key=len, reverse=True)
+        if "\n" in secret or "\r" in secret:
+            expanded.update(segment for segment in secret.splitlines() if segment.strip())
+    return sorted(expanded, key=lambda value: (-len(value), value))
 
 
 def redact_output(text: str, known_secrets: list[str] | None = None) -> tuple[str, int]:
     """Scrub known secret values and high-confidence token patterns from output."""
     if not text:
         return text, 0
-    redacted = text
-    hits = 0
-
-    for secret in expand_redaction_secrets(known_secrets):
-        if secret in redacted:
-            hits += redacted.count(secret)
-            redacted = redacted.replace(secret, "[REDACTED_BY_AGENTCAGE]")
+    secrets = expand_redaction_secrets(known_secrets)
+    if secrets:
+        redacted, hits = re.subn("|".join(re.escape(value) for value in secrets), "[REDACTED_BY_AGENTCAGE]", text)
+    else:
+        redacted, hits = text, 0
 
     for _, pattern in SECRET_PATTERNS:
         redacted, count = pattern.subn("[REDACTED_BY_AGENTCAGE]", redacted)
@@ -255,29 +249,30 @@ def redact_output(text: str, known_secrets: list[str] | None = None) -> tuple[st
     return redacted, hits
 
 
-def _parse_gitignore(root: Path) -> list[str]:
-    gi = root / ".gitignore"
-    if not gi.exists():
-        return []
-    rules = []
-    for line in gi.read_text(encoding="utf-8", errors="ignore").splitlines():
-        s = line.strip()
-        if s and not s.startswith("#"):
-            rules.append(s)
-    return rules
+def _git_ignored_paths(root: Path, paths: list[str]) -> set[str]:
+    if not paths:
+        return set()
+    try:
+        ignored = subprocess.run(
+            ["git", "-C", str(root), "check-ignore", "--stdin", "-z"],
+            input=b"".join(os.fsencode(path) + b"\x00" for path in paths),
+            capture_output=True, timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return set()
+    if ignored.returncode not in (0, 1):
+        return set()
+    return {os.fsdecode(path) for path in ignored.stdout.split(b"\x00") if path}
 
 
-def _is_covered_by_gitignore(rel_posix: str, rules: list[str]) -> bool:
-    name = Path(rel_posix).name
-    for rule in rules:
-        clean = rule.rstrip("/")
-        if fnmatch.fnmatch(rel_posix, clean) or fnmatch.fnmatch(name, clean):
-            return True
-        if clean == ".env" and name == ".env":
-            return True
-        if clean == ".env*" and name.startswith(".env"):
-            return True
-    return False
+def _audit_path_info(path: Path) -> os.stat_result | None:
+    try:
+        info = path.lstat()
+    except OSError:
+        return None
+    if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        return None
+    return info
 
 
 def audit_workspace(root: Path, extra_exclude: Sequence[str] | None = None) -> dict:
@@ -286,36 +281,34 @@ def audit_workspace(root: Path, extra_exclude: Sequence[str] | None = None) -> d
     Returns a structured report with a 0-100 readiness score.
     """
     root = root.resolve()
-    gitignore_rules = _parse_gitignore(root)
-
     exposed_env: list[str] = []
     excluded_keys: list[str] = []
-    unignored_secrets: list[str] = []
     inline_leaks: list[dict] = []
 
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in dirnames if d not in IGNORED_DIRS]
+        dirnames[:] = [
+            d for d in dirnames
+            if d.lower() not in IGNORED_DIRS
+            and (info := _audit_path_info(Path(dirpath) / d)) is not None and stat.S_ISDIR(info.st_mode)
+        ]
         for fname in filenames:
             fpath = Path(dirpath) / fname
-            if fpath.is_symlink():
+            info = _audit_path_info(fpath)
+            if info is None or not stat.S_ISREG(info.st_mode) or fname.lower() in IGNORED_DIRS:
                 continue
             rel = fpath.relative_to(root).as_posix()
 
             if is_env_secret_file(fname):
                 exposed_env.append(rel)
-                if not _is_covered_by_gitignore(rel, gitignore_rules):
-                    unignored_secrets.append(rel)
                 continue
 
             if is_excluded_secret_file(rel, extra_globs=extra_exclude):
                 excluded_keys.append(rel)
-                if not _is_covered_by_gitignore(rel, gitignore_rules):
-                    unignored_secrets.append(rel)
                 continue
 
             # Scan small text source files for hardcoded keys
             try:
-                size = fpath.stat().st_size
+                size = info.st_size
                 if size == 0 or size > 256_000:
                     continue
                 raw = fpath.read_bytes()
@@ -335,6 +328,8 @@ def audit_workspace(root: Path, extra_exclude: Sequence[str] | None = None) -> d
                 if len(inline_leaks) >= 25:
                     break
 
+    candidates = exposed_env + excluded_keys
+    unignored_secrets = set(candidates) - _git_ignored_paths(root, candidates)
     score = 100
     score -= min(len(exposed_env) * 10, 25)
     score -= min(len(excluded_keys) * 15, 30)

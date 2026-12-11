@@ -95,17 +95,21 @@ agentcage run --allow-net --pass-env ANTHROPIC_API_KEY -- claude -p "fix tests"
 agentcage run --allow-write "src/**" --allow-write "tests/**" -- python3 refactor.py
 ```
 
-At the approval prompt (`[y]es / [N]o / [d]iff / [s]elect`), press `s` to cherry-pick changes file by file.
+At the approval prompt (`[y]es / [N]o / [d]iff / [s]elect`), press `s` to cherry-pick changes file by file. Press `q` during selection to cancel the writeback.
 
-Commands after `--` preserve their argument boundaries. Pass `--shell` for a single shell expression that uses redirects, pipes, or command chaining. `--pass-env VAR` reads from the host environment (falling back to `.env`), injects `-e VAR` without putting the value in argv, and still redacts the value if printed to stdout/stderr.
+Commands after `--` preserve their argument boundaries. Pass `--shell` for a single shell expression that uses redirects, pipes, or command chaining. `--pass-env VAR` reads the host environment first and falls back to a single-line value from `.env`. Export multiline values in the host environment. Values stay out of Docker's command line and are masked in live output and approval previews. `--yes` applies changes only after a successful command.
 
 ### 4. Project defaults (`.agentcage.toml`) & `pre-commit`
 
-Save per-repo defaults (image, `pass_env`, `allow_write`, `extra_exclude`, timeout) so daily runs stay 1 command:
+Create per-repository defaults with `agentcage init`.
 
 ```bash
 agentcage init
 ```
+
+Write-scope and exclusion rules apply automatically. Review the file and pass `--trust-config` to use its image, network, environment, and resource settings. The container cannot edit `.agentcage.toml` through writeback.
+
+Strict audits use Git's effective ignore rules. Tracked credential files and paths whose ignore status cannot be verified count as unignored.
 
 Or wire `agentcage audit --strict` into `.pre-commit-config.yaml`:
 
@@ -137,7 +141,7 @@ $ agentcage run --show-diff --shell -- "cat .env && echo 'v2' > app.py && echo '
 [agentcage] staged 4 files | cloaked 1 .env | omitted 1 secret files | net: offline (--network none)
 OPENAI_API_KEY=__CAGED_SECRET_1__
 DATABASE_URL=__CAGED_SECRET_2__
-[agentcage] container destroyed | image: python:3.12-slim | exit 0 (462 ms)
+[agentcage] run finished | image: python:3.12-slim | exit 0 (462 ms)
 
 Workspace changes: +1 added, ~1 modified, -0 deleted
   + helper.py

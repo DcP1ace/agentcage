@@ -9,7 +9,7 @@
 
 纯 Python 标准库实现，零第三方依赖，跨平台支持 **Windows / macOS / Linux**。
 
-[English Documentation (README.md)](README.md)
+[English Documentation (README.md)](README.md) · [5 分钟新手实战教程](docs/getting-started.zh-CN.md)
 
 <p align="center">
   <img src="assets/demo.gif" alt="agentcage 终端演示：.env 隐身、Diff 审批与一键撤回" width="820" />

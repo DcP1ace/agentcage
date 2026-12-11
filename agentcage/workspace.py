@@ -350,7 +350,7 @@ def compute_workspace_diff(
 
 
 def _history_path(host_root: Path) -> Path:
-    return _safe_path(host_root, f"{STATE_DIR_NAME}/{HISTORY_FILE_NAME}")
+    return _safe_path(host_root.resolve(), f"{STATE_DIR_NAME}/{HISTORY_FILE_NAME}")
 
 
 def _snapshot_path(host_root: Path, snapshot_id: str) -> Path:

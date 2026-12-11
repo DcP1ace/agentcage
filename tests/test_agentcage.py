@@ -218,6 +218,8 @@ class TestShadowWorkspaceAndUndo(unittest.TestCase):
         (backup / "app.py").write_text("legacy original\n", encoding="utf-8")
         entry = {"id": snap_id, "modified": ["app.py"], "added": [], "deleted": [], "undone": False}
         (state / "history.json").write_text(json.dumps([entry]), encoding="utf-8")
+        alternate_root = self.host_dir / ".." / self.host_dir.name
+        self.assertEqual(load_history(alternate_root), [entry])
         undo_snapshot(self.host_dir)
         self.assertEqual((self.host_dir / "app.py").read_text(encoding="utf-8"), "legacy original\n")
 

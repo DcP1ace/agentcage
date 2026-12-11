@@ -125,6 +125,8 @@ repos:
 
 Once you approve changes, `agentcage` checks for workspace conflicts, automatically writes `.agentcage/.gitignore` (`*`), and records a recoverable snapshot in `.agentcage/snapshots/` before writing files. Use `show` to inspect any snapshot's diff and `undo` to restore it even when writeback is interrupted. Undo checks for newer edits before restoring files.
 
+On POSIX hosts, the approval summary includes regular file permission changes such as `0644 -> 0755`, and undo restores the prior mode. Text previews are omitted above 256 KiB per file version or 2,000 combined input lines. The omission is shown before approval and the file can still be selected for writeback. New snapshots retain the redacted approval preview even after later edits or undo. Older snapshots can display a patch when their recorded hashes still match.
+
 ```bash
 agentcage history
 agentcage show

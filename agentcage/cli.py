@@ -96,6 +96,16 @@ def _print_file_patch(
             print(S.dim(display))
 
 
+def _mode_label(before: int | None, after: int | None) -> str:
+    if before == after:
+        return ""
+    if before is None:
+        return f" [mode {after:04o}]"
+    if after is None:
+        return f" [mode {before:04o}]"
+    return f" [mode {before:04o} -> {after:04o}]"
+
+
 def _print_diff_summary(
     diff: WorkspaceDiff, show_patch: bool = False, secrets: list[str] | None = None,
 ) -> None:
@@ -105,12 +115,13 @@ def _print_diff_summary(
             f"~{len(diff.modified)} modified, -{len(diff.deleted)} deleted"
         )
     )
-    for ch in diff.added:
-        print(f"  {S.green('+ ' + _display_text(ch.rel_path, secrets))}")
-    for ch in diff.modified:
-        print(f"  {S.yellow('~ ' + _display_text(ch.rel_path, secrets))}")
-    for ch in diff.deleted:
-        print(f"  {S.red('- ' + _display_text(ch.rel_path, secrets))}")
+    for changes, symbol, color in (
+        (diff.added, "+", S.green), (diff.modified, "~", S.yellow), (diff.deleted, "-", S.red),
+    ):
+        for ch in changes:
+            mode = _mode_label(ch.before_mode, ch.after_mode)
+            note = f" [{ch.preview_note}]" if ch.preview_note else ""
+            print(f"  {color(symbol + ' ' + _display_text(ch.rel_path, secrets))}{mode}{note}")
 
     if diff.blocked_symlinks:
         print(S.red(f"\n  [blocked] Ignored {len(diff.blocked_symlinks)} symlink(s) created inside cage:"))
@@ -142,10 +153,12 @@ def _select_changes_interactively(diff: WorkspaceDiff, secrets: list[str] | None
     print(S.bold(f"\nSelect files to apply ({total} file(s)):"))
     for idx, ch in enumerate(changes, start=1):
         sym = sym_map.get(ch.kind, "?")
+        mode = _mode_label(ch.before_mode, ch.after_mode)
+        note = f" [{ch.preview_note}]" if ch.preview_note else ""
         while True:
             try:
                 ans = input(
-                    f"  [{idx}/{total}] {sym} {_display_text(ch.rel_path, secrets)} "
+                    f"  [{idx}/{total}] {sym} {_display_text(ch.rel_path, secrets)}{mode}{note} "
                     "— apply? [y]es / [N]o / [d]iff / [a]ll / [q]uit without applying: "
                 ).strip().lower()
             except EOFError:
@@ -296,11 +309,9 @@ def cmd_show(args: argparse.Namespace) -> int:
     for f in info["files"]:
         sym = S.green("+") if f["kind"] == "added" else S.yellow("~") if f["kind"] == "modified" else S.red("-")
         drift_tag = S.yellow(" [modified on host since snapshot]") if f["drifted"] else ""
-        print(f"    {sym} {_display_text(f['rel_path'])}{drift_tag}")
-
-    if status == "undone":
-        print(S.dim("\n(Snapshot has already been rolled back; patch omitted.)"))
-        return 0
+        mode = _mode_label(f["before_mode"], f["after_mode"])
+        note = f" [{f['preview_note']}]" if f["preview_note"] else ""
+        print(f"    {sym} {_display_text(f['rel_path'])}{mode}{drift_tag}{note}")
 
     if not args.no_diff:
         for f in info["files"]:
@@ -557,7 +568,9 @@ def cmd_run(args: argparse.Namespace) -> int:
             return result.exit_code
 
         safe_command = redact_output(cmd_str, redaction_secrets)[0]
-        manifest = apply_changes(host_root, shadow_dir, diff, command=safe_command)
+        manifest = apply_changes(
+            host_root, shadow_dir, diff, command=safe_command, redaction_secrets=redaction_secrets,
+        )
         print(
             S.green(
                 f"[agentcage] applied changes. Snapshot saved: {manifest['id']} "

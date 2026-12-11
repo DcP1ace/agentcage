@@ -35,6 +35,7 @@ from agentcage.cloak import (
     is_excluded_secret_file,
     matches_extra_exclude,
     parse_env_assignments,
+    redact_output,
     validate_env_var_name,
 )
 from agentcage.config import CONFIG_FILE_NAME
@@ -43,6 +44,8 @@ STATE_DIR_NAME = ".agentcage"
 SNAPSHOTS_DIR_NAME = "snapshots"
 HISTORY_FILE_NAME = "history.json"
 MAX_FILE_BYTES_DEFAULT = 25 * 1024 * 1024  # 25 MB safety cap per staged file
+MAX_PREVIEW_BYTES = 256 * 1024  # Per side of the patch.
+MAX_PREVIEW_LINES = 2_000  # Total input lines per patch, to bound diff computation.
 
 
 @dataclass
@@ -53,6 +56,9 @@ class FileChange:
     is_binary: bool = False
     before_hash: str | None = None
     after_hash: str | None = None
+    before_mode: int | None = None
+    after_mode: int | None = None
+    preview_note: str | None = None
 
 
 @dataclass
@@ -208,17 +214,22 @@ def _workspace_file(root: Path, rel_posix: str) -> Path:
     return _safe_path(root, rel_posix)
 
 
-def _file_hash(path: Path) -> str | None:
+def _file_mode(info: os.stat_result) -> int | None:
+    return stat.S_IMODE(info.st_mode) if os.name == "posix" else None
+
+
+def _file_state(path: Path) -> tuple[str | None, int | None]:
     info = _lstat(path)
     if info is None:
-        return None
+        return None, None
     if _is_link(info) or not stat.S_ISREG(info.st_mode):
         raise ValueError(f"Expected a regular file: {path}")
-    return _sha256_file(path)
+    return _sha256_file(path), _file_mode(info)
 
 
-def _expect_hash(path: Path, expected: str | None) -> None:
-    if _file_hash(path) != expected:
+def _expect_file(path: Path, expected_hash: str | None, expected_mode: int | None = None) -> None:
+    file_hash, mode = _file_state(path)
+    if file_hash != expected_hash or (expected_mode is not None and mode != expected_mode):
         raise ValueError(f"Workspace conflict: {path}")
 
 
@@ -232,7 +243,7 @@ def stage_workspace(
     Create an isolated shadow copy of `host_root` in a temporary directory.
     Returns:
       - shadow_dir: Path to temporary staged workspace
-      - cloak_report: Which files were cloaked/omitted and secret strings for redaction
+      - cloak_report: Cloaked/omitted files, redaction secrets, and staged POSIX modes
       - baseline_hashes: {rel_posix: sha256} of all non-cloaked staged files
     """
     host_root = host_root.resolve()
@@ -306,21 +317,41 @@ def _stage_files(
 
             shutil.copy2(src, dst)
             baseline_hashes[rel_posix] = _sha256_file(dst)
+            if (mode := _file_mode(dst.stat())) is not None:
+                report.baseline_modes[rel_posix] = mode
 
     return report, baseline_hashes
 
 
-def _make_unified_diff(rel_posix: str, old_path: Path | None, new_path: Path | None) -> tuple[list[str], bool]:
-    old_bytes = old_path.read_bytes() if (old_path and old_path.exists()) else b""
-    new_bytes = new_path.read_bytes() if (new_path and new_path.exists()) else b""
+def _make_unified_diff(
+    rel_posix: str, old_path: Path | None, new_path: Path | None,
+) -> tuple[list[str], bool, str | None]:
+    old_size = old_path.stat().st_size if old_path is not None else 0
+    new_size = new_path.stat().st_size if new_path is not None else 0
+    size_note = f"Preview omitted ({old_size} B -> {new_size} B, limit {MAX_PREVIEW_BYTES} B per file version)"
+    if max(old_size, new_size) > MAX_PREVIEW_BYTES:
+        return [], False, size_note
+
+    def read_preview(path: Path | None) -> bytes:
+        if path is None:
+            return b""
+        with path.open("rb") as stream:
+            return stream.read(MAX_PREVIEW_BYTES + 1)
+
+    old_bytes, new_bytes = read_preview(old_path), read_preview(new_path)
+    if max(len(old_bytes), len(new_bytes)) > MAX_PREVIEW_BYTES:
+        return [], False, size_note
     if _is_binary_bytes(old_bytes) or _is_binary_bytes(new_bytes):
-        return [f"Binary file ({len(old_bytes)} B -> {len(new_bytes)} B)"], True
+        return [f"Binary file ({len(old_bytes)} B -> {len(new_bytes)} B)"], True, None
 
     try:
         old_lines = old_bytes.decode("utf-8").splitlines(keepends=True)
         new_lines = new_bytes.decode("utf-8").splitlines(keepends=True)
     except UnicodeDecodeError:
-        return [f"Binary file ({len(old_bytes)} B -> {len(new_bytes)} B)"], True
+        return [f"Binary file ({len(old_bytes)} B -> {len(new_bytes)} B)"], True, None
+    line_count = len(old_lines) + len(new_lines)
+    if line_count > MAX_PREVIEW_LINES:
+        return [], False, f"Preview omitted ({line_count} input lines, limit {MAX_PREVIEW_LINES})"
 
     patch = difflib.unified_diff(
         old_lines,
@@ -338,7 +369,7 @@ def _make_unified_diff(rel_posix: str, old_path: Path | None, new_path: Path | N
             diff.append(line[:-1].replace("\r", r"\r"))
         else:
             diff.extend([line.replace("\r", r"\r"), r"\ No newline at end of file"])
-    return diff, False
+    return diff, False, None
 
 
 def compute_workspace_diff(
@@ -406,26 +437,26 @@ def compute_workspace_diff(
 
             seen_shadow.add(rel_posix)
             shadow_hash = _sha256_file(spath)
-
-            if rel_posix not in baseline_hashes:
-                if scope_patterns and not matches_allow_write(rel_posix, scope_patterns):
-                    result.blocked_scope_writes.append(rel_posix)
-                    continue
-                host_file = _workspace_file(host_root, rel_posix)
-                _expect_hash(host_file, None)
-                diff_lines, is_bin = _make_unified_diff(rel_posix, None, spath)
-                result.added.append(FileChange(rel_posix, "added", diff_lines, is_bin, after_hash=shadow_hash))
-            elif shadow_hash != baseline_hashes[rel_posix]:
-                if scope_patterns and not matches_allow_write(rel_posix, scope_patterns):
-                    result.blocked_scope_writes.append(rel_posix)
-                    continue
-                host_file = _workspace_file(host_root, rel_posix)
-                before_hash = baseline_hashes[rel_posix]
-                _expect_hash(host_file, before_hash)
-                diff_lines, is_bin = _make_unified_diff(rel_posix, host_file, spath)
-                result.modified.append(FileChange(
-                    rel_posix, "modified", diff_lines, is_bin, before_hash=before_hash, after_hash=shadow_hash,
-                ))
+            shadow_mode = _file_mode(info)
+            before_hash = baseline_hashes.get(rel_posix)
+            before_mode = cloak_report.baseline_modes.get(rel_posix)
+            if shadow_hash == before_hash and shadow_mode == before_mode:
+                continue
+            if scope_patterns and not matches_allow_write(rel_posix, scope_patterns):
+                result.blocked_scope_writes.append(rel_posix)
+                continue
+            host_file = _workspace_file(host_root, rel_posix)
+            _expect_file(host_file, before_hash, before_mode)
+            kind = "added" if before_hash is None else "modified"
+            diff_lines, is_bin, note = [], False, None
+            if shadow_hash != before_hash:
+                old_path = None if before_hash is None else host_file
+                diff_lines, is_bin, note = _make_unified_diff(rel_posix, old_path, spath)
+            change = FileChange(
+                rel_posix, kind, diff_lines, is_bin, before_hash, shadow_hash,
+                before_mode=before_mode, after_mode=shadow_mode, preview_note=note,
+            )
+            (result.added if kind == "added" else result.modified).append(change)
 
     blocked_links = set(result.blocked_symlinks)
     for rel_posix in sorted(baseline_hashes.keys()):
@@ -444,9 +475,13 @@ def compute_workspace_diff(
                 continue
             host_file = _workspace_file(host_root, rel_posix)
             before_hash = baseline_hashes[rel_posix]
-            _expect_hash(host_file, before_hash)
-            diff_lines, is_bin = _make_unified_diff(rel_posix, host_file, None)
-            result.deleted.append(FileChange(rel_posix, "deleted", diff_lines, is_bin, before_hash=before_hash))
+            before_mode = cloak_report.baseline_modes.get(rel_posix)
+            _expect_file(host_file, before_hash, before_mode)
+            diff_lines, is_bin, note = _make_unified_diff(rel_posix, host_file, None)
+            result.deleted.append(FileChange(
+                rel_posix, "deleted", diff_lines, is_bin, before_hash=before_hash,
+                before_mode=before_mode, preview_note=note,
+            ))
 
     return result
 
@@ -584,6 +619,7 @@ def _save_history(host_root: Path, entries: list[dict]) -> None:
 
 def _copy_into_workspace(
     src: Path, host_root: Path, rel_posix: str, before_hash: str | None, after_hash: str,
+    before_mode: int | None = None, after_mode: int | None = None,
 ) -> None:
     dst = _workspace_file(host_root, rel_posix)
     dst.parent.mkdir(parents=True, exist_ok=True)
@@ -592,9 +628,9 @@ def _copy_into_workspace(
     temp = Path(name)
     try:
         shutil.copy2(src, temp)
-        _expect_hash(temp, after_hash)
+        _expect_file(temp, after_hash, after_mode)
         dst = _workspace_file(host_root, rel_posix)
-        _expect_hash(dst, before_hash)
+        _expect_file(dst, before_hash, before_mode)
         if before_hash is not None:
             os.replace(temp, dst)
         elif os.name == "nt":
@@ -616,12 +652,14 @@ def _apply_preflight(host_root: Path, shadow_dir: Path, diff: WorkspaceDiff) -> 
         if dst in targets:
             raise ValueError(f"Multiple changes target the same path: {change.rel_path}")
         targets.add(dst)
-        _expect_hash(dst, change.before_hash)
+        _expect_file(dst, change.before_hash, change.before_mode)
         if change.kind != "deleted":
             src = _workspace_file(shadow_dir, change.rel_path)
             if change.after_hash is None:
                 raise ValueError(f"Missing hash for staged file: {change.rel_path}")
-            _expect_hash(src, change.after_hash)
+            if change.after_mode is not None and change.after_mode & 0o7000:
+                raise ValueError(f"Special POSIX mode bits are not allowed in writeback: {change.rel_path}")
+            _expect_file(src, change.after_hash, change.after_mode)
             parent = dst.parent
             while parent != host_root and _lstat(parent) is None:
                 new_dirs.add(parent)
@@ -635,6 +673,8 @@ def apply_changes(
     shadow_dir: Path,
     diff: WorkspaceDiff,
     command: str,
+    *,
+    redaction_secrets: list[str] | None = None,
 ) -> dict:
     """
     Create an automatic rollback snapshot in `.agentcage/snapshots/<id>/`,
@@ -657,11 +697,20 @@ def apply_changes(
 
         for change in diff.modified + diff.deleted:
             src = _workspace_file(host_root, change.rel_path)
-            _expect_hash(src, change.before_hash)
+            _expect_file(src, change.before_hash, change.before_mode)
             dest = _safe_path(backup_root, change.rel_path)
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src, dest)
-            _expect_hash(dest, change.before_hash)
+            _expect_file(dest, change.before_hash, change.before_mode)
+
+        _write_json(_safe_path(snap_dir, "preview.json"), {
+            change.rel_path: {
+                "diff_lines": [redact_output(line, redaction_secrets)[0] for line in change.diff_lines],
+                "is_binary": change.is_binary,
+                "preview_note": change.preview_note,
+            }
+            for change in diff.all_changes
+        })
 
         manifest = {
             "id": snap_id,
@@ -672,6 +721,9 @@ def apply_changes(
             "deleted": [change.rel_path for change in diff.deleted],
             "before_hashes": {change.rel_path: change.before_hash for change in diff.all_changes},
             "after_hashes": {change.rel_path: change.after_hash for change in diff.all_changes},
+            "before_modes": {change.rel_path: change.before_mode for change in diff.all_changes},
+            "after_modes": {change.rel_path: change.after_mode for change in diff.all_changes},
+            "recorded_preview": True,
             "created_dirs": created_dirs,
             "status": "pending",
             "undone": False,
@@ -685,10 +737,13 @@ def apply_changes(
             for change in diff.added + diff.modified:
                 assert change.after_hash is not None  # Checked before creating the snapshot.
                 src = _workspace_file(shadow_dir, change.rel_path)
-                _copy_into_workspace(src, host_root, change.rel_path, change.before_hash, change.after_hash)
+                _copy_into_workspace(
+                    src, host_root, change.rel_path, change.before_hash, change.after_hash,
+                    change.before_mode, change.after_mode,
+                )
             for change in diff.deleted:
                 dst = _workspace_file(host_root, change.rel_path)
-                _expect_hash(dst, change.before_hash)
+                _expect_file(dst, change.before_hash, change.before_mode)
                 dst.unlink()
 
             manifest["status"] = "applied"
@@ -740,33 +795,40 @@ def _undo_locked(host_root: Path, snapshot_id: str | None) -> dict:
     snap_dir = _snapshot_path(host_root, snap_id)
     before = target_entry.get("before_hashes")
     after = target_entry.get("after_hashes")
+    before_modes = target_entry.get("before_modes", {})
+    after_modes = target_entry.get("after_modes", {})
     backup_root = _safe_path(snap_dir, "backup")
-    planned: dict[str, tuple[str | None, str | None]] = {}
+    planned: dict[str, tuple[tuple[str | None, int | None], tuple[str | None, int | None]]] = {}
     for kind in ("added", "modified", "deleted"):
         for rel_path in target_entry.get(kind, []):
-            current = _file_hash(_workspace_file(host_root, rel_path))
-            original = None if kind == "added" else _file_hash(_workspace_file(backup_root, rel_path))
-            if kind != "added" and original is None:
+            current = _file_state(_workspace_file(host_root, rel_path))
+            original = (None, None) if kind == "added" else _file_state(_workspace_file(backup_root, rel_path))
+            if kind != "added" and original[0] is None:
                 raise ValueError(f"Snapshot backup is missing: {rel_path}")
+            before_mode, after_mode = before_modes.get(rel_path), after_modes.get(rel_path)
+            track_modes = os.name == "posix" and (before_mode is not None or after_mode is not None)
+            if not track_modes:
+                current, original = (current[0], None), (original[0], None)
+                before_mode = after_mode = None
             if before is not None and after is not None:
-                if original != before[rel_path]:
+                if original != (before[rel_path], before_mode):
                     raise ValueError(f"Snapshot backup has changed: {rel_path}")
-                if current not in (before[rel_path], after[rel_path]):
+                if current not in ((before[rel_path], before_mode), (after[rel_path], after_mode)):
                     raise ValueError(f"Workspace changed after snapshot: {rel_path}")
             if current != original:
                 planned[rel_path] = (current, original)
 
     removed_added: list[str] = []
     restored_files: list[str] = []
-    for rel_path, (current, original) in planned.items():
-        if original is None:
+    for rel_path, ((current_hash, current_mode), (original_hash, original_mode)) in planned.items():
+        if original_hash is None:
             dst = _workspace_file(host_root, rel_path)
-            _expect_hash(dst, current)
+            _expect_file(dst, current_hash, current_mode)
             dst.unlink()
             removed_added.append(rel_path)
         else:
             src = _workspace_file(backup_root, rel_path)
-            _copy_into_workspace(src, host_root, rel_path, current, original)
+            _copy_into_workspace(src, host_root, rel_path, current_hash, original_hash, current_mode, original_mode)
             restored_files.append(rel_path)
 
     for rel_path in target_entry.get("created_dirs", []):
@@ -880,8 +942,7 @@ def prune_snapshots(host_root: Path, keep: int = 10) -> dict:
 
 def show_snapshot(host_root: Path, snapshot_id: str | None = None) -> dict:
     """
-    Inspect a recorded snapshot (latest by default, or specific `snapshot_id`),
-    including per-file unified diffs when the snapshot is active/pending.
+    Inspect the saved approval preview for the latest or specified snapshot.
     """
     host_root = host_root.resolve()
     history = load_history(host_root)
@@ -904,7 +965,19 @@ def show_snapshot(host_root: Path, snapshot_id: str | None = None) -> dict:
     status = "undone" if is_undone else target_entry.get("status", "applied")
     snap_dir = _snapshot_path(host_root, snap_id)
     backup_root = _safe_path(snap_dir, "backup")
+    before_hashes = target_entry.get("before_hashes") or {}
     after_hashes = target_entry.get("after_hashes") or {}
+    before_modes = target_entry.get("before_modes", {})
+    after_modes = target_entry.get("after_modes", {})
+    recorded_preview = target_entry.get("recorded_preview", False)
+    previews = {}
+    if recorded_preview:
+        try:
+            saved = json.loads(_safe_path(snap_dir, "preview.json").read_text(encoding="utf-8"))
+            if isinstance(saved, dict):
+                previews = saved
+        except (OSError, ValueError):
+            pass  # The historical patch cannot be recovered from the live workspace.
 
     files_info: list[dict] = []
     for kind in ("added", "modified", "deleted"):
@@ -912,29 +985,34 @@ def show_snapshot(host_root: Path, snapshot_id: str | None = None) -> dict:
             diff_lines: list[str] = []
             is_binary = False
             drifted = False
+            preview_note = None
+            after_mode = after_modes.get(rel_path)
 
-            if not is_undone:
-                host_file = _workspace_file(host_root, rel_path)
-                host_exists = _lstat(host_file) is not None
-                if rel_path in after_hashes:
-                    drifted = _file_hash(host_file) != after_hashes[rel_path]
+            if not is_undone and rel_path in after_hashes:
+                try:
+                    host_file = _workspace_file(host_root, rel_path)
+                    _expect_file(host_file, after_hashes[rel_path], after_mode if os.name == "posix" else None)
+                except (OSError, ValueError):
+                    drifted = True
 
-                if kind == "added":
-                    diff_lines, is_binary = _make_unified_diff(rel_path, None, host_file if host_exists else None)
-                elif kind == "modified":
-                    backup_file = _workspace_file(backup_root, rel_path)
-                    b_exists = _lstat(backup_file) is not None
-                    diff_lines, is_binary = _make_unified_diff(
-                        rel_path,
-                        backup_file if b_exists else None,
-                        host_file if host_exists else None,
-                    )
-                else:  # deleted
-                    backup_file = _workspace_file(backup_root, rel_path)
-                    b_exists = _lstat(backup_file) is not None
-                    diff_lines, is_binary = _make_unified_diff(
-                        rel_path, backup_file if b_exists else None, None
-                    )
+            if recorded_preview:
+                preview = previews.get(rel_path, {})
+                diff_lines = preview.get("diff_lines", [])
+                is_binary = preview.get("is_binary", False)
+                preview_note = preview.get("preview_note") if preview else "Saved preview unavailable"
+            elif not is_undone:
+                preview_note = "Historical preview unavailable for this older snapshot"
+                if not drifted and rel_path in before_hashes and rel_path in after_hashes:
+                    try:
+                        backup_file = None if kind == "added" else _workspace_file(backup_root, rel_path)
+                        if backup_file is not None:
+                            _expect_file(backup_file, before_hashes[rel_path])
+                        diff_lines, is_binary, preview_note = _make_unified_diff(
+                            rel_path, backup_file, None if kind == "deleted" else host_file,
+                        )
+                        diff_lines = [redact_output(line)[0] for line in diff_lines]
+                    except (OSError, ValueError):
+                        pass
 
             files_info.append(
                 {
@@ -943,6 +1021,9 @@ def show_snapshot(host_root: Path, snapshot_id: str | None = None) -> dict:
                     "is_binary": is_binary,
                     "drifted": drifted,
                     "diff_lines": diff_lines,
+                    "before_mode": before_modes.get(rel_path),
+                    "after_mode": after_mode,
+                    "preview_note": preview_note,
                 }
             )
 

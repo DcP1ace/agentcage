@@ -217,10 +217,10 @@ class TestShadowWorkspaceAndUndo(unittest.TestCase):
         diff = compute_workspace_diff(self.host_dir, self.shadow_dir, report, baseline)
         copy_file = workspace._copy_into_workspace
 
-        def interrupted_copy(src, host_root, rel_path, before, after):
+        def interrupted_copy(src, host_root, rel_path, *states):
             if rel_path == "keep.txt":
                 raise OSError("simulated write failure")
-            return copy_file(src, host_root, rel_path, before, after)
+            return copy_file(src, host_root, rel_path, *states)
 
         with patch.object(workspace, "_copy_into_workspace", side_effect=interrupted_copy):
             with self.assertRaisesRegex(ValueError, "requires recovery"):
@@ -261,6 +261,99 @@ class TestShadowWorkspaceAndUndo(unittest.TestCase):
         (self.shadow_dir / "large.txt").write_text("".join(f"line {i}\n" for i in range(150)), encoding="utf-8")
         diff = compute_workspace_diff(self.host_dir, self.shadow_dir, report, baseline)
         self.assertEqual(diff.added[0].diff_lines[-1].replace(r"\r", ""), "+line 149")
+
+    def test_large_preview_is_omitted_without_running_the_text_differ(self):
+        self.shadow_dir, report, baseline = stage_workspace(self.host_dir)
+        big = b"x" * (workspace.MAX_PREVIEW_BYTES + 1)
+        (self.shadow_dir / "big.txt").write_bytes(big)
+        (self.shadow_dir / "many-lines.txt").write_bytes(b"a\n" * (workspace.MAX_PREVIEW_LINES + 1))
+        with patch.object(workspace.difflib, "unified_diff", side_effect=AssertionError("oversize patch")):
+            diff = compute_workspace_diff(self.host_dir, self.shadow_dir, report, baseline)
+        self.assertEqual([change.diff_lines for change in diff.added], [[], []])
+        self.assertIn("per file version", diff.added[0].preview_note)
+        self.assertIn("input lines", diff.added[1].preview_note)
+        output = io.StringIO()
+        with redirect_stdout(output):
+            cli._print_diff_summary(diff)
+        self.assertIn("Preview omitted", output.getvalue())
+        manifest = apply_changes(self.host_dir, self.shadow_dir, diff, "write large file")
+        self.assertEqual((self.host_dir / "big.txt").read_bytes(), big)
+        shown = show_snapshot(self.host_dir, manifest["id"])
+        self.assertEqual(shown["files"][0]["preview_note"], diff.added[0].preview_note)
+        undo_snapshot(self.host_dir)
+        self.assertFalse((self.host_dir / "big.txt").exists())
+
+    @unittest.skipUnless(os.name == "posix", "POSIX mode bits required")
+    def test_mode_only_changes_follow_scope_approval_and_undo(self):
+        host = self.host_dir / "app.py"
+        host.chmod(0o644)
+        self.shadow_dir, report, baseline = stage_workspace(self.host_dir)
+        (self.shadow_dir / "app.py").chmod(0o755)
+        blocked = compute_workspace_diff(self.host_dir, self.shadow_dir, report, baseline, allow_write=["docs/*"])
+        self.assertTrue(blocked.is_empty)
+        self.assertEqual(blocked.blocked_scope_writes, ["app.py"])
+        diff = compute_workspace_diff(self.host_dir, self.shadow_dir, report, baseline)
+        change, = diff.modified
+        self.assertEqual(change.before_hash, change.after_hash)
+        self.assertEqual((change.before_mode, change.after_mode), (0o644, 0o755))
+        with patch("builtins.input", return_value="n") as prompt, redirect_stdout(io.StringIO()):
+            self.assertTrue(cli._select_changes_interactively(diff).is_empty)
+        self.assertIn("0644 -> 0755", prompt.call_args.args[0])
+        self.assertEqual(stat.S_IMODE(host.stat().st_mode), 0o644)
+
+        manifest = apply_changes(self.host_dir, self.shadow_dir, diff, "make executable")
+        self.assertEqual(stat.S_IMODE(host.stat().st_mode), 0o755)
+        file, = show_snapshot(self.host_dir, manifest["id"])["files"]
+        self.assertEqual((file["before_mode"], file["after_mode"]), (0o644, 0o755))
+        host.chmod(0o744)
+        self.assertTrue(show_snapshot(self.host_dir, manifest["id"])["files"][0]["drifted"])
+        with self.assertRaisesRegex(ValueError, "changed after snapshot"):
+            undo_snapshot(self.host_dir)
+        host.chmod(0o755)
+        undo_snapshot(self.host_dir)
+        self.assertEqual(stat.S_IMODE(host.stat().st_mode), 0o644)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX mode bits required")
+    def test_mode_drift_on_either_side_invalidates_approval(self):
+        host = self.host_dir / "app.py"
+        host.chmod(0o644)
+        self.shadow_dir, report, baseline = stage_workspace(self.host_dir)
+        shadow = self.shadow_dir / "app.py"
+        shadow.chmod(0o755)
+        diff = compute_workspace_diff(self.host_dir, self.shadow_dir, report, baseline)
+        for path, expected in [(host, 0o644), (shadow, 0o755)]:
+            with self.subTest(path=path):
+                path.chmod(0o744)
+                with self.assertRaisesRegex(ValueError, "Workspace conflict"):
+                    apply_changes(self.host_dir, self.shadow_dir, diff, "make executable")
+                path.chmod(expected)
+        self.assertEqual(load_history(self.host_dir), [])
+
+    def test_snapshot_shows_reviewed_patch_after_host_drift_and_redacts_values(self):
+        self.shadow_dir, report, baseline = stage_workspace(self.host_dir)
+        secret = "private-fixture-value-12345"
+        (self.shadow_dir / "app.py").write_bytes(f"approved {secret}\n".encode("utf-8"))
+        diff = compute_workspace_diff(self.host_dir, self.shadow_dir, report, baseline)
+        manifest = apply_changes(self.host_dir, self.shadow_dir, diff, "write", redaction_secrets=[secret])
+        host = self.host_dir / "app.py"
+        host.write_text("unrelated edit\n", encoding="utf-8")
+        for remove in (False, True):
+            if remove:
+                host.unlink()
+            shown = show_snapshot(self.host_dir, manifest["id"])
+            file, = shown["files"]
+            self.assertTrue(file["drifted"])
+            self.assertIn("+approved [REDACTED_BY_AGENTCAGE]", file["diff_lines"])
+            self.assertNotIn("unrelated edit", str(shown))
+            self.assertNotIn(secret, str(shown))
+
+        # Older snapshots only had hashes and a backup, so a drifted patch is unavailable.
+        manifest.pop("recorded_preview")
+        history_path = self.host_dir / ".agentcage" / "history.json"
+        history_path.write_text(json.dumps([manifest]), encoding="utf-8")
+        legacy_file, = show_snapshot(self.host_dir, manifest["id"])["files"]
+        self.assertEqual(legacy_file["diff_lines"], [])
+        self.assertIn("older snapshot", legacy_file["preview_note"])
 
     def test_reparse_point_is_rejected_during_path_validation(self):
         reparse = SimpleNamespace(
@@ -432,10 +525,10 @@ class TestShadowWorkspaceAndUndo(unittest.TestCase):
         diff = compute_workspace_diff(self.host_dir, self.shadow_dir, report, baseline)
         copy_file = workspace._copy_into_workspace
 
-        def fail_second(src, host_root, rel_path, before, after):
+        def fail_second(src, host_root, rel_path, *states):
             if rel_path == "keep.txt":
                 raise OSError("boom")
-            return copy_file(src, host_root, rel_path, before, after)
+            return copy_file(src, host_root, rel_path, *states)
 
         with patch.object(workspace, "_copy_into_workspace", side_effect=fail_second):
             with self.assertRaisesRegex(ValueError, "requires recovery"):
@@ -639,7 +732,7 @@ extra_exclude = ["config/secrets.yaml", "*.p8"]
         undo_snapshot(self.host_dir, manifest["id"])
         shown_after = show_snapshot(self.host_dir, manifest["id"])
         self.assertEqual(shown_after["status"], "undone")
-        self.assertEqual(shown_after["files"][0]["diff_lines"], [])
+        self.assertEqual(shown_after["files"][0]["diff_lines"], shown["files"][0]["diff_lines"])
 
 
 class TestLiveDockerCage(unittest.TestCase):
@@ -652,6 +745,25 @@ class TestLiveDockerCage(unittest.TestCase):
         docker_info = inspect_docker()
         if not docker_info["ok"]:
             self.skipTest(f"Docker not running: {docker_info['error']}")
+
+    @unittest.skipUnless(os.name == "posix", "POSIX mode bits required")
+    def test_cli_approves_mode_only_docker_changes(self):
+        with tempfile.TemporaryDirectory(prefix="agentcage_modes_") as directory:
+            script = Path(directory) / "script.sh"
+            script.write_bytes(b"#!/bin/sh\necho ready\n")
+            script.chmod(0o644)
+            cli_args = [sys.executable, "-m", "agentcage"]
+            run = [*cli_args, "run", "--cwd", directory, "--", "chmod", "755", "script.sh"]
+            for answer, mode in [("n\n", 0o644), ("y\n", 0o755)]:
+                result = subprocess.run(run, input=answer, capture_output=True, encoding="utf-8", timeout=40)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("0644 -> 0755", result.stdout)
+                self.assertEqual(stat.S_IMODE(script.stat().st_mode), mode)
+            result = subprocess.run(
+                [*cli_args, "undo", "--cwd", directory], capture_output=True, encoding="utf-8", timeout=10,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(stat.S_IMODE(script.stat().st_mode), 0o644)
 
     def test_docker_cage_enforces_offline_readonly_and_cloaking(self):
         host_dir = Path(tempfile.mkdtemp(prefix="agentcage_live_"))

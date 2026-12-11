@@ -18,10 +18,12 @@ import hashlib
 import json
 import os
 import shutil
+import stat
 import tempfile
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from agentcage.cloak import (
     IGNORED_DIRS,
@@ -43,6 +45,8 @@ class FileChange:
     kind: str  # "added" | "modified" | "deleted"
     diff_lines: list[str] = field(default_factory=list)
     is_binary: bool = False
+    before_hash: str | None = None
+    after_hash: str | None = None
 
 
 @dataclass
@@ -74,14 +78,77 @@ def _is_binary_bytes(sample: bytes) -> bool:
     return b"\x00" in sample[:4096]
 
 
-def _safe_resolve_under(base: Path, rel_posix: str) -> Path:
-    """Prevent path traversal when mapping a relative path onto a base directory."""
-    clean = rel_posix.replace("\\", "/").lstrip("/")
-    target = (base / clean).resolve()
-    base_resolved = base.resolve()
-    if not target.is_relative_to(base_resolved):
-        raise ValueError(f"Path escape blocked: {rel_posix}")
+def _lstat(path: Path) -> os.stat_result | None:
+    try:
+        return path.lstat()
+    except FileNotFoundError:
+        return None
+
+
+def _is_link(info: os.stat_result) -> bool:
+    return stat.S_ISLNK(info.st_mode) or bool(
+        getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    )
+
+
+def _invalid_windows_name(name: str) -> bool:
+    if hasattr(os.path, "isreserved"):
+        return os.path.isreserved(name) or "\\" in name
+    return "\\" in name or ":" in name or name.endswith((" ", ".")) or PureWindowsPath(name).is_reserved()
+
+
+def _safe_path(base: Path, rel_posix: str) -> Path:
+    """Check every path component before a host or shadow file is accessed."""
+    parts = rel_posix.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        raise ValueError(f"Invalid workspace path: {rel_posix}")
+    if os.name == "nt" and any(_invalid_windows_name(part) for part in parts):
+        raise ValueError(f"Invalid Windows workspace path: {rel_posix}")
+
+    target = base
+    for index, part in enumerate(parts):
+        target = target / part
+        info = _lstat(target)
+        if info is None:
+            return target.joinpath(*parts[index + 1:])
+        if _is_link(info):
+            raise ValueError(f"Link blocked in workspace path: {rel_posix}")
+        if index < len(parts) - 1 and not stat.S_ISDIR(info.st_mode):
+            raise ValueError(f"Expected a directory in workspace path: {rel_posix}")
+        if os.name == "nt":
+            # Expand short names and reject aliases of paths with different protection rules.
+            if target.resolve(strict=True) != target:
+                raise ValueError(f"Ambiguous Windows workspace path: {rel_posix}")
     return target
+
+
+def _protected_path(rel_posix: str) -> bool:
+    parts = rel_posix.split("/")
+    return (
+        any(part.lower() in IGNORED_DIRS for part in parts)
+        or is_env_secret_file(parts[-1])
+        or is_excluded_secret_file(rel_posix)
+    )
+
+
+def _workspace_file(root: Path, rel_posix: str) -> Path:
+    if _protected_path(rel_posix):
+        raise ValueError(f"Protected workspace path: {rel_posix}")
+    return _safe_path(root, rel_posix)
+
+
+def _file_hash(path: Path) -> str | None:
+    info = _lstat(path)
+    if info is None:
+        return None
+    if _is_link(info) or not stat.S_ISREG(info.st_mode):
+        raise ValueError(f"Expected a regular file: {path}")
+    return _sha256_file(path)
+
+
+def _expect_hash(path: Path, expected: str | None) -> None:
+    if _file_hash(path) != expected:
+        raise ValueError(f"Workspace conflict: {path}")
 
 
 def stage_workspace(
@@ -98,19 +165,39 @@ def stage_workspace(
     """
     host_root = host_root.resolve()
     shadow_dir = Path(tempfile.mkdtemp(prefix="agentcage_work_")).resolve()
+    try:
+        report, baseline_hashes = _stage_files(host_root, shadow_dir, cloak_secrets, max_file_bytes)
+    except BaseException:
+        shutil.rmtree(shadow_dir, ignore_errors=True)
+        raise
+    return shadow_dir, report, baseline_hashes
+
+
+def _stage_files(
+    host_root: Path, shadow_dir: Path, cloak_secrets: bool, max_file_bytes: int,
+) -> tuple[CloakReport, dict[str, str]]:
     report = CloakReport()
     baseline_hashes: dict[str, str] = {}
     secret_counter = 1
 
     for dirpath, dirnames, filenames in os.walk(host_root):
-        dirnames[:] = sorted(d for d in dirnames if d not in IGNORED_DIRS)
+        dirnames[:] = sorted(
+            name for name in dirnames
+            if name.lower() not in IGNORED_DIRS
+            and (info := _lstat(Path(dirpath) / name)) is not None
+            and not _is_link(info)
+        )
         rel_dir = Path(dirpath).relative_to(host_root)
         target_dir = shadow_dir / rel_dir
         target_dir.mkdir(parents=True, exist_ok=True)
 
         for fname in sorted(filenames):
             src = Path(dirpath) / fname
-            if src.is_symlink():
+            info = _lstat(src)
+            if (
+                info is None or _is_link(info) or not stat.S_ISREG(info.st_mode)
+                or fname.lower() in IGNORED_DIRS
+            ):
                 continue
             rel_posix = src.relative_to(host_root).as_posix()
 
@@ -118,17 +205,17 @@ def stage_workspace(
                 report.excluded_secret_files.append(rel_posix)
                 continue
 
-            try:
-                size = src.stat().st_size
-            except OSError:
-                continue
-            if size > max_file_bytes:
+            if info.st_size > max_file_bytes:
                 continue
 
             dst = target_dir / fname
             if cloak_secrets and is_env_secret_file(fname):
-                raw_text = src.read_text(encoding="utf-8-sig", errors="ignore")
-                cloaked_text, secrets, secret_counter = cloak_env_content(raw_text, secret_counter)
+                try:
+                    raw_text = src.read_text(encoding="utf-8-sig")
+                    cloaked_text, secrets, secret_counter = cloak_env_content(raw_text, secret_counter)
+                except ValueError:
+                    report.excluded_secret_files.append(rel_posix)
+                    continue
                 dst.write_text(cloaked_text, encoding="utf-8")
                 report.cloaked_env_files.append(rel_posix)
                 report.masked_values.extend(secrets)
@@ -137,7 +224,7 @@ def stage_workspace(
             shutil.copy2(src, dst)
             baseline_hashes[rel_posix] = _sha256_file(dst)
 
-    return shadow_dir, report, baseline_hashes
+    return report, baseline_hashes
 
 
 def _make_unified_diff(rel_posix: str, old_path: Path | None, new_path: Path | None) -> tuple[list[str], bool]:
@@ -146,19 +233,29 @@ def _make_unified_diff(rel_posix: str, old_path: Path | None, new_path: Path | N
     if _is_binary_bytes(old_bytes) or _is_binary_bytes(new_bytes):
         return [f"Binary file ({len(old_bytes)} B -> {len(new_bytes)} B)"], True
 
-    old_lines = old_bytes.decode("utf-8", errors="replace").splitlines()
-    new_lines = new_bytes.decode("utf-8", errors="replace").splitlines()
-    diff = list(
-        difflib.unified_diff(
-            old_lines,
-            new_lines,
-            fromfile=f"a/{rel_posix}",
-            tofile=f"b/{rel_posix}",
-            lineterm="",
-            n=2,
-        )
+    try:
+        old_lines = old_bytes.decode("utf-8").splitlines(keepends=True)
+        new_lines = new_bytes.decode("utf-8").splitlines(keepends=True)
+    except UnicodeDecodeError:
+        return [f"Binary file ({len(old_bytes)} B -> {len(new_bytes)} B)"], True
+
+    patch = difflib.unified_diff(
+        old_lines,
+        new_lines,
+        fromfile=f"a/{rel_posix}",
+        tofile=f"b/{rel_posix}",
+        lineterm="",
+        n=2,
     )
-    return diff[:120], False
+    diff = []
+    for index, line in enumerate(patch):
+        if index < 2 or line.startswith("@@"):
+            diff.append(line)
+        elif line.endswith("\n"):
+            diff.append(line[:-1].replace("\r", r"\r"))
+        else:
+            diff.extend([line.replace("\r", r"\r"), r"\ No newline at end of file"])
+    return diff, False
 
 
 def compute_workspace_diff(
@@ -177,16 +274,21 @@ def compute_workspace_diff(
     protected = cloak_report.protected_rel_paths
     result = WorkspaceDiff()
     seen_shadow: set[str] = set()
+    shadow_dirs: set[str] = set()
 
     for dirpath, dirnames, filenames in os.walk(shadow_dir, followlinks=False):
+        shadow_dirs.add(Path(dirpath).relative_to(shadow_dir).as_posix())
         # Refuse to descend into symlinks or ignored system dirs
         clean_dirs = []
         for d in sorted(dirnames):
             full_d = Path(dirpath) / d
-            if full_d.is_symlink():
+            info = _lstat(full_d)
+            if info is None:
+                continue
+            if _is_link(info):
                 result.blocked_symlinks.append(full_d.relative_to(shadow_dir).as_posix())
                 continue
-            if d in IGNORED_DIRS:
+            if d.lower() in IGNORED_DIRS:
                 continue
             clean_dirs.append(d)
         dirnames[:] = clean_dirs
@@ -195,11 +297,18 @@ def compute_workspace_diff(
             spath = Path(dirpath) / fname
             rel_posix = spath.relative_to(shadow_dir).as_posix()
 
-            if spath.is_symlink():
-                result.blocked_symlinks.append(rel_posix)
+            info = _lstat(spath)
+            if info is None:
                 continue
+            if _is_link(info):
+                result.blocked_symlinks.append(rel_posix)
+                if rel_posix in baseline_hashes:
+                    seen_shadow.add(rel_posix)
+                continue
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError(f"Expected a regular file in shadow workspace: {rel_posix}")
 
-            if rel_posix in protected or is_env_secret_file(fname) or is_excluded_secret_file(rel_posix):
+            if rel_posix in protected or _protected_path(rel_posix):
                 # If agent tried to create a brand-new secret file or touch a cloaked one, keep host untouched
                 if rel_posix not in protected:
                     result.blocked_secret_writes.append(rel_posix)
@@ -209,47 +318,146 @@ def compute_workspace_diff(
             shadow_hash = _sha256_file(spath)
 
             if rel_posix not in baseline_hashes:
+                host_file = _workspace_file(host_root, rel_posix)
+                _expect_hash(host_file, None)
                 diff_lines, is_bin = _make_unified_diff(rel_posix, None, spath)
-                result.added.append(FileChange(rel_posix, "added", diff_lines, is_bin))
+                result.added.append(FileChange(rel_posix, "added", diff_lines, is_bin, after_hash=shadow_hash))
             elif shadow_hash != baseline_hashes[rel_posix]:
-                host_file = _safe_resolve_under(host_root, rel_posix)
+                host_file = _workspace_file(host_root, rel_posix)
+                before_hash = baseline_hashes[rel_posix]
+                _expect_hash(host_file, before_hash)
                 diff_lines, is_bin = _make_unified_diff(rel_posix, host_file, spath)
-                result.modified.append(FileChange(rel_posix, "modified", diff_lines, is_bin))
+                result.modified.append(FileChange(
+                    rel_posix, "modified", diff_lines, is_bin, before_hash=before_hash, after_hash=shadow_hash,
+                ))
 
+    blocked_links = set(result.blocked_symlinks)
     for rel_posix in sorted(baseline_hashes.keys()):
         if rel_posix in protected:
             continue
         if rel_posix not in seen_shadow:
-            host_file = _safe_resolve_under(host_root, rel_posix)
+            if any(parent.as_posix() in blocked_links for parent in PurePosixPath(rel_posix).parents):
+                continue
+            if rel_posix in shadow_dirs:
+                raise ValueError(f"File changed to a directory in shadow workspace: {rel_posix}")
+            host_file = _workspace_file(host_root, rel_posix)
+            before_hash = baseline_hashes[rel_posix]
+            _expect_hash(host_file, before_hash)
             diff_lines, is_bin = _make_unified_diff(rel_posix, host_file, None)
-            result.deleted.append(FileChange(rel_posix, "deleted", diff_lines, is_bin))
+            result.deleted.append(FileChange(rel_posix, "deleted", diff_lines, is_bin, before_hash=before_hash))
 
     return result
 
 
 def _history_path(host_root: Path) -> Path:
-    return host_root / STATE_DIR_NAME / HISTORY_FILE_NAME
+    return _safe_path(host_root, f"{STATE_DIR_NAME}/{HISTORY_FILE_NAME}")
 
 
-def _snapshots_dir(host_root: Path) -> Path:
-    return host_root / STATE_DIR_NAME / SNAPSHOTS_DIR_NAME
+def _snapshot_path(host_root: Path, snapshot_id: str) -> Path:
+    if not isinstance(snapshot_id, str) or not snapshot_id or any(
+        character not in "0123456789-" for character in snapshot_id
+    ):
+        raise ValueError("Invalid snapshot ID")
+    return _safe_path(host_root, f"{STATE_DIR_NAME}/{SNAPSHOTS_DIR_NAME}/{snapshot_id}")
+
+
+@contextmanager
+def _workspace_lock(host_root: Path):
+    lock_path = _safe_path(host_root, f"{STATE_DIR_NAME}/lock")
+    lock_path.parent.mkdir(exist_ok=True)
+    with lock_path.open("a+b") as lock:
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise ValueError("Could not acquire the AgentCage workspace lock") from exc
+        yield
 
 
 def load_history(host_root: Path) -> list[dict]:
     hp = _history_path(host_root)
-    if not hp.exists():
+    info = _lstat(hp)
+    if info is None:
         return []
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError("AgentCage history must be a regular file")
     try:
         data = json.loads(hp.read_text(encoding="utf-8"))
-        return data if isinstance(data, list) else []
-    except Exception:
-        return []
+    except (UnicodeError, json.JSONDecodeError) as exc:
+        raise ValueError("AgentCage history could not be read") from exc
+    if not isinstance(data, list) or not all(isinstance(entry, dict) and "id" in entry for entry in data):
+        raise ValueError("Invalid AgentCage history")
+    return data
+
+
+def _write_json(path: Path, data: dict | list[dict]) -> None:
+    fd, name = tempfile.mkstemp(dir=path.parent)
+    temp = Path(name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as file:
+            json.dump(data, file, ensure_ascii=False, indent=2)
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
 
 
 def _save_history(host_root: Path, entries: list[dict]) -> None:
-    hp = _history_path(host_root)
-    hp.parent.mkdir(parents=True, exist_ok=True)
-    hp.write_text(json.dumps(entries, ensure_ascii=False, indent=2), encoding="utf-8")
+    _write_json(_history_path(host_root), entries)
+
+
+def _copy_into_workspace(
+    src: Path, host_root: Path, rel_posix: str, before_hash: str | None, after_hash: str,
+) -> None:
+    dst = _workspace_file(host_root, rel_posix)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(dir=dst.parent)
+    os.close(fd)
+    temp = Path(name)
+    try:
+        shutil.copy2(src, temp)
+        _expect_hash(temp, after_hash)
+        dst = _workspace_file(host_root, rel_posix)
+        _expect_hash(dst, before_hash)
+        if before_hash is not None:
+            os.replace(temp, dst)
+        elif os.name == "nt":
+            os.rename(temp, dst)
+        else:
+            # Publish a new file without overwriting another writer's destination.
+            os.link(temp, dst)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def _apply_preflight(host_root: Path, shadow_dir: Path, diff: WorkspaceDiff) -> list[str]:
+    targets: set[Path] = set()
+    new_dirs: set[Path] = set()
+    for change in diff.all_changes:
+        dst = _workspace_file(host_root, change.rel_path)
+        if dst in targets:
+            raise ValueError(f"Multiple changes target the same path: {change.rel_path}")
+        targets.add(dst)
+        _expect_hash(dst, change.before_hash)
+        if change.kind != "deleted":
+            src = _workspace_file(shadow_dir, change.rel_path)
+            if change.after_hash is None:
+                raise ValueError(f"Missing hash for staged file: {change.rel_path}")
+            _expect_hash(src, change.after_hash)
+            parent = dst.parent
+            while parent != host_root and _lstat(parent) is None:
+                new_dirs.add(parent)
+                parent = parent.parent
+    relative_dirs = (path.relative_to(host_root).as_posix() for path in new_dirs)
+    return sorted(relative_dirs, key=lambda path: (-path.count("/"), path))
 
 
 def apply_changes(
@@ -264,50 +472,62 @@ def apply_changes(
     """
     host_root = host_root.resolve()
     shadow_dir = shadow_dir.resolve()
-    now = datetime.now(timezone.utc)
-    snap_id = now.strftime("%Y%m%d-%H%M%S-%f")[:20]
-    snap_dir = _snapshots_dir(host_root) / snap_id
-    backup_root = snap_dir / "backup"
-    backup_root.mkdir(parents=True, exist_ok=True)
+    with _workspace_lock(host_root):
+        history = load_history(host_root)
+        pending = next((entry for entry in history if entry.get("status") == "pending"), None)
+        if pending is not None:
+            raise ValueError(f"Recover unfinished snapshot {pending['id']} with agentcage undo")
 
-    # 1. Backup pre-change host files for modified & deleted entries
-    for ch in diff.modified + diff.deleted:
-        host_file = _safe_resolve_under(host_root, ch.rel_path)
-        if host_file.exists() and not host_file.is_symlink():
-            dest = _safe_resolve_under(backup_root, ch.rel_path)
+        created_dirs = _apply_preflight(host_root, shadow_dir, diff)
+        now = datetime.now(timezone.utc)
+        snap_id = now.strftime("%Y%m%d-%H%M%S-%f")
+        snap_dir = _snapshot_path(host_root, snap_id)
+        snap_dir.mkdir(parents=True)
+        backup_root = snap_dir / "backup"
+
+        for change in diff.modified + diff.deleted:
+            src = _workspace_file(host_root, change.rel_path)
+            _expect_hash(src, change.before_hash)
+            dest = _safe_path(backup_root, change.rel_path)
             dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(host_file, dest)
+            shutil.copy2(src, dest)
+            _expect_hash(dest, change.before_hash)
 
-    manifest = {
-        "id": snap_id,
-        "timestamp": now.isoformat(),
-        "command": command,
-        "added": [c.rel_path for c in diff.added],
-        "modified": [c.rel_path for c in diff.modified],
-        "deleted": [c.rel_path for c in diff.deleted],
-        "undone": False,
-    }
-    (snap_dir / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+        manifest = {
+            "id": snap_id,
+            "timestamp": now.isoformat(),
+            "command": command,
+            "added": [change.rel_path for change in diff.added],
+            "modified": [change.rel_path for change in diff.modified],
+            "deleted": [change.rel_path for change in diff.deleted],
+            "before_hashes": {change.rel_path: change.before_hash for change in diff.all_changes},
+            "after_hashes": {change.rel_path: change.after_hash for change in diff.all_changes},
+            "created_dirs": created_dirs,
+            "status": "pending",
+            "undone": False,
+        }
+        manifest_path = snap_dir / "manifest.json"
+        _write_json(manifest_path, manifest)
+        history.append(manifest)
+        _save_history(host_root, history)
 
-    # 2. Apply added & modified files from shadow to host
-    for ch in diff.added + diff.modified:
-        src = _safe_resolve_under(shadow_dir, ch.rel_path)
-        if src.is_symlink() or not src.exists():
-            continue
-        dst = _safe_resolve_under(host_root, ch.rel_path)
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src, dst)
+        try:
+            for change in diff.added + diff.modified:
+                assert change.after_hash is not None  # Checked before creating the snapshot.
+                src = _workspace_file(shadow_dir, change.rel_path)
+                _copy_into_workspace(src, host_root, change.rel_path, change.before_hash, change.after_hash)
+            for change in diff.deleted:
+                dst = _workspace_file(host_root, change.rel_path)
+                _expect_hash(dst, change.before_hash)
+                dst.unlink()
 
-    # 3. Apply deletions on host
-    for ch in diff.deleted:
-        dst = _safe_resolve_under(host_root, ch.rel_path)
-        if dst.exists() and not dst.is_symlink():
-            dst.unlink()
-
-    # 4. Append to history log
-    history = load_history(host_root)
-    history.append(manifest)
-    _save_history(host_root, history)
+            manifest["status"] = "applied"
+            _write_json(manifest_path, manifest)
+            _save_history(host_root, history)
+        except (OSError, ValueError) as exc:
+            raise ValueError(
+                f"Snapshot {snap_id} requires recovery. Run agentcage undo {snap_id}. {exc}"
+            ) from exc
     return manifest
 
 
@@ -317,6 +537,13 @@ def undo_snapshot(host_root: Path, snapshot_id: str | None = None) -> dict:
     Restores modified/deleted files and removes files added by that run.
     """
     host_root = host_root.resolve()
+    if _lstat(_history_path(host_root)) is None:
+        raise ValueError("No agentcage snapshots found in this workspace.")
+    with _workspace_lock(host_root):
+        return _undo_locked(host_root, snapshot_id)
+
+
+def _undo_locked(host_root: Path, snapshot_id: str | None) -> dict:
     history = load_history(host_root)
     if not history:
         raise ValueError("No agentcage snapshots found in this workspace.")
@@ -329,6 +556,8 @@ def undo_snapshot(host_root: Path, snapshot_id: str | None = None) -> dict:
                 break
         if not target_entry:
             raise ValueError(f"Snapshot not found: {snapshot_id}")
+        if target_entry.get("undone"):
+            raise ValueError(f"Snapshot has already been rolled back: {snapshot_id}")
     else:
         for entry in reversed(history):
             if not entry.get("undone"):
@@ -338,43 +567,50 @@ def undo_snapshot(host_root: Path, snapshot_id: str | None = None) -> dict:
             raise ValueError("All snapshots have already been rolled back.")
 
     snap_id = target_entry["id"]
-    snap_dir = _snapshots_dir(host_root) / snap_id
-    backup_root = snap_dir / "backup"
+    snap_dir = _snapshot_path(host_root, snap_id)
+    before = target_entry.get("before_hashes")
+    after = target_entry.get("after_hashes")
+    backup_root = _safe_path(snap_dir, "backup")
+    planned: dict[str, tuple[str | None, str | None]] = {}
+    for kind in ("added", "modified", "deleted"):
+        for rel_path in target_entry.get(kind, []):
+            current = _file_hash(_workspace_file(host_root, rel_path))
+            original = None if kind == "added" else _file_hash(_workspace_file(backup_root, rel_path))
+            if kind != "added" and original is None:
+                raise ValueError(f"Snapshot backup is missing: {rel_path}")
+            if before is not None and after is not None:
+                if original != before[rel_path]:
+                    raise ValueError(f"Snapshot backup has changed: {rel_path}")
+                if current not in (before[rel_path], after[rel_path]):
+                    raise ValueError(f"Workspace changed after snapshot: {rel_path}")
+            if current != original:
+                planned[rel_path] = (current, original)
 
     removed_added: list[str] = []
     restored_files: list[str] = []
-
-    # 1. Remove files that were added in that run
-    for rel_posix in target_entry.get("added", []):
-        dst = _safe_resolve_under(host_root, rel_posix)
-        if dst.exists() and not dst.is_symlink():
+    for rel_path, (current, original) in planned.items():
+        if original is None:
+            dst = _workspace_file(host_root, rel_path)
+            _expect_hash(dst, current)
             dst.unlink()
-            removed_added.append(rel_posix)
-            # Clean empty parent dirs inside host_root
-            parent = dst.parent
-            while parent != host_root and parent.is_relative_to(host_root):
-                try:
-                    parent.rmdir()
-                    parent = parent.parent
-                except OSError:
-                    break
+            removed_added.append(rel_path)
+        else:
+            src = _workspace_file(backup_root, rel_path)
+            _copy_into_workspace(src, host_root, rel_path, current, original)
+            restored_files.append(rel_path)
 
-    # 2. Restore modified & deleted files from backup
-    for rel_posix in target_entry.get("modified", []) + target_entry.get("deleted", []):
-        bak = _safe_resolve_under(backup_root, rel_posix)
-        if bak.exists():
-            dst = _safe_resolve_under(host_root, rel_posix)
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(bak, dst)
-            restored_files.append(rel_posix)
+    for rel_path in target_entry.get("created_dirs", []):
+        directory = _workspace_file(host_root, rel_path)
+        try:
+            directory.rmdir()
+        except OSError:
+            pass
 
     target_entry["undone"] = True
+    target_entry["status"] = "undone"
     target_entry["undone_at"] = datetime.now(timezone.utc).isoformat()
+    _write_json(_safe_path(snap_dir, "manifest.json"), target_entry)
     _save_history(host_root, history)
-
-    manifest_path = snap_dir / "manifest.json"
-    if manifest_path.exists():
-        manifest_path.write_text(json.dumps(target_entry, ensure_ascii=False, indent=2), encoding="utf-8")
 
     return {
         "id": snap_id,

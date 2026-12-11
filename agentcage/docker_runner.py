@@ -16,6 +16,7 @@ import os
 import subprocess
 import time
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -134,7 +135,7 @@ def pick_default_image(local_images: list[str] | None = None) -> str:
 
 def run_in_docker_cage(
     shadow_dir: Path,
-    command: str,
+    command: str | Sequence[str],
     image: str | None = None,
     allow_net: bool = False,
     memory: str = "512m",
@@ -147,6 +148,10 @@ def run_in_docker_cage(
     Execute `command` inside an ephemeral hardened Docker container mounted
     exclusively onto `shadow_dir` at `/work`.
     """
+    args = ["sh", "-c", command] if isinstance(command, str) else list(command)
+    if not args or not args[0]:
+        raise ValueError("Missing container executable")
+
     chosen_image = image or pick_default_image()
     container_name = f"agentcage-{uuid.uuid4().hex[:10]}"
     mount_src = str(shadow_dir.resolve())
@@ -155,7 +160,6 @@ def run_in_docker_cage(
         "docker",
         "run",
         "--rm",
-        "-i",
         "--name",
         container_name,
         "--read-only",
@@ -181,20 +185,25 @@ def run_in_docker_cage(
         f"{mount_src}:/work:rw",
         "-w",
         "/work",
+        "--entrypoint",
+        args[0],
     ]
     # On POSIX hosts, run container as host UID:GID so non-root owns 0700 shadow_dir with --cap-drop ALL
     if hasattr(os, "getuid") and hasattr(os, "getgid"):
         docker_cmd.extend(["--user", f"{os.getuid()}:{os.getgid()}"])
     if not allow_net:
         docker_cmd.extend(["--network", "none"])
+    if stdin_bytes is not None:
+        docker_cmd.append("-i")
 
-    docker_cmd.extend([chosen_image, "sh", "-c", command])
+    docker_cmd.extend(["--", chosen_image, *args[1:]])
 
     started = time.perf_counter()
     try:
         proc = subprocess.run(
             docker_cmd,
             input=stdin_bytes,
+            stdin=subprocess.DEVNULL if stdin_bytes is None else None,
             capture_output=True,
             timeout=timeout_sec,
         )

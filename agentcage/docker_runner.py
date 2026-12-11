@@ -43,7 +43,7 @@ def inspect_docker() -> dict:
     """Check Docker CLI/daemon readiness and list locally available lightweight images."""
     try:
         ver = subprocess.run(
-            ["docker", "version", "--format", "{{.Server.Version}}"],
+            ["docker", "version", "--format", "{{.Server.Version}}|{{.Server.Os}}"],
             capture_output=True,
             text=True,
             timeout=5,
@@ -51,12 +51,30 @@ def inspect_docker() -> dict:
         if ver.returncode != 0:
             return {
                 "ok": False,
+                "linux_containers": False,
                 "server_version": None,
+                "server_os": None,
                 "local_images": [],
                 "recommended_image": None,
                 "error": (ver.stderr or ver.stdout or "Docker daemon is not running.").strip(),
             }
-        server_version = ver.stdout.strip()
+        parts = ver.stdout.strip().split("|", 1)
+        server_version = parts[0].strip()
+        server_os = parts[1].strip().lower() if len(parts) > 1 else "linux"
+        linux_containers = server_os == "linux"
+        if not linux_containers:
+            return {
+                "ok": False,
+                "linux_containers": False,
+                "server_version": server_version,
+                "server_os": server_os,
+                "local_images": [],
+                "recommended_image": None,
+                "error": (
+                    f"Docker daemon is running in '{server_os}' container mode. "
+                    "Switch Docker Desktop to Linux containers to run agentcage."
+                ),
+            }
         imgs = subprocess.run(
             ["docker", "images", "--format", "{{.Repository}}:{{.Tag}}"],
             capture_output=True,
@@ -67,7 +85,9 @@ def inspect_docker() -> dict:
         recommended = pick_default_image(local_images)
         return {
             "ok": True,
+            "linux_containers": True,
             "server_version": server_version,
+            "server_os": server_os,
             "local_images": local_images,
             "recommended_image": recommended,
             "error": None,
@@ -75,7 +95,9 @@ def inspect_docker() -> dict:
     except FileNotFoundError:
         return {
             "ok": False,
+            "linux_containers": False,
             "server_version": None,
+            "server_os": None,
             "local_images": [],
             "recommended_image": None,
             "error": "Docker CLI not found in PATH. Install Docker Desktop or Docker Engine.",
@@ -83,7 +105,9 @@ def inspect_docker() -> dict:
     except Exception as exc:
         return {
             "ok": False,
+            "linux_containers": False,
             "server_version": None,
+            "server_os": None,
             "local_images": [],
             "recommended_image": None,
             "error": str(exc),
@@ -158,6 +182,9 @@ def run_in_docker_cage(
         "-w",
         "/work",
     ]
+    # On POSIX hosts, run container as host UID:GID so non-root owns 0700 shadow_dir with --cap-drop ALL
+    if hasattr(os, "getuid") and hasattr(os, "getgid"):
+        docker_cmd.extend(["--user", f"{os.getuid()}:{os.getgid()}"])
     if not allow_net:
         docker_cmd.extend(["--network", "none"])
 

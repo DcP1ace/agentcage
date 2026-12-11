@@ -72,30 +72,36 @@ agentcage doctor
 
 ```bash
 agentcage audit .
+
+# Use as a CI / pre-commit gate (exits non-zero on unignored secrets or leaks)
+agentcage audit --strict --fail-under 90 .
 ```
+
+Add `# agentcage: ignore` (or `// agentcage: ignore`) on a line to exempt known test fixtures.
 
 ### 3. Run any command inside a cloaked Docker cage
 
 ```bash
-# Offline by default, .env values masked, real files untouched until you approve
+# Offline by default, .env values masked, output streamed & redacted live
 agentcage run -- python3 refactor_script.py
 
 # Preview changes without touching the host (--dry-run)
 agentcage run --dry-run --show-diff --shell -- "echo hello > demo.txt"
 
-# Allow outbound network explicitly when installing packages or calling APIs
-agentcage run --allow-net --image python:3.12-slim -- python3 fetch_data.py
+# Allow outbound network + pass ONLY one allowlisted API key (all other .env secrets stay cloaked)
+agentcage run --allow-net --pass-env ANTHROPIC_API_KEY -- claude -p "fix tests"
 ```
 
-Commands after `--` preserve their argument boundaries. Pass `--shell` for a single shell expression that uses redirects, pipes, or command chaining.
+Commands after `--` preserve their argument boundaries. Pass `--shell` for a single shell expression that uses redirects, pipes, or command chaining. `--pass-env VAR` reads from the host environment (falling back to `.env`), injects `-e VAR` without putting the value in argv, and still redacts the value if printed to stdout/stderr.
 
-### 4. Instant rollback (`undo`) & audit trail (`history`)
+### 4. Instant rollback (`undo`), audit trail (`history`) & cleanup (`prune`)
 
-Once you approve changes, `agentcage` checks for workspace conflicts and records a recoverable snapshot in `.agentcage/snapshots/` before writing files. Use `undo` to restore the snapshot even when writeback is interrupted. Undo checks for newer edits before restoring files.
+Once you approve changes, `agentcage` checks for workspace conflicts, automatically writes `.agentcage/.gitignore` (`*`), and records a recoverable snapshot in `.agentcage/snapshots/` before writing files. Use `undo` to restore the snapshot even when writeback is interrupted. Undo checks for newer edits before restoring files.
 
 ```bash
 agentcage history
 agentcage undo
+agentcage prune --keep 10
 ```
 
 ---
@@ -159,10 +165,11 @@ What `agentcage` is **not**:
 
 | Command | Description |
 | :--- | :--- |
-| `agentcage run [opts] -- <cmd>` | Run `<cmd>` inside an ephemeral cloaked Docker cage with diff approval |
+| `agentcage run [opts] -- <cmd>` | Run `<cmd>` inside an ephemeral cloaked Docker cage with live streaming redaction & diff approval (supports `--pass-env VAR`, `--allow-net`, `--shell`, `--dry-run`) |
 | `agentcage undo [snapshot_id]` | Roll back the latest (or specified) applied snapshot |
 | `agentcage history` | Show applied runs, file change counts, and snapshot IDs |
-| `agentcage audit [dir]` | Scan a workspace for exposed `.env` files, keys, missing `.gitignore` rules, and hardcoded tokens |
+| `agentcage prune [--keep N \| --all]` | Clean up undone and older snapshots (always preserves pending recovery snapshots) |
+| `agentcage audit [dir]` | Scan for exposed `.env` files, keys, and hardcoded tokens (supports `--strict` and `--fail-under N` for CI) |
 | `agentcage doctor` | Verify Docker engine connectivity and default sandbox image |
 
 ---

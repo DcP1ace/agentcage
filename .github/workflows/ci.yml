@@ -31,7 +31,7 @@ jobs:
         run: python -m unittest discover -s tests -v
 
       - name: Smoke test CLI entrypoint
-        run: agentcage --version && agentcage audit .
+        run: agentcage --version && agentcage audit --strict .
 
   package:
     runs-on: ubuntu-latest
@@ -54,4 +54,4 @@ jobs:
           python -m venv "$RUNNER_TEMP/wheel-smoke"
           "$RUNNER_TEMP/wheel-smoke/bin/pip" install dist/*.whl
           "$RUNNER_TEMP/wheel-smoke/bin/agentcage" --version
-          "$RUNNER_TEMP/wheel-smoke/bin/agentcage" audit .
+          "$RUNNER_TEMP/wheel-smoke/bin/agentcage" audit --strict .

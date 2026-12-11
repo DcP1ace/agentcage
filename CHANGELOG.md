@@ -2,6 +2,14 @@
 
 All notable changes to `agentcage` (`agentcage-cli` on PyPI) are documented here.
 
+## [0.2.0] - 2026-12-11
+
+### Added
+- `--pass-env VAR` minimal-privilege env allowlist on `agentcage run`: resolves allowlisted variable names from the host environment (falling back to `.env`), injects via Docker `-e VAR` without placing values in process argv, and still redacts passed values if printed to stdout/stderr.
+- Real-time streaming stdout/stderr with live line-by-line secret redaction (including multiline secret segments) and clean container cleanup on `Ctrl+C` or timeout.
+- CI / pre-commit gate flags on `agentcage audit`: `--strict` (fails on unignored secrets or hardcoded leaks), `--fail-under SCORE`, and `# agentcage: ignore` / `// agentcage: ignore` inline exemptions.
+- Automatic `.agentcage/.gitignore` (`*`) creation to prevent accidentally committing local snapshots, plus `agentcage prune [--keep N | --all]` to safely reclaim disk space while always preserving `pending` recovery snapshots.
+
 ## [0.1.1] - 2026-12-11
 
 ### Added

@@ -16,20 +16,29 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from agentcage import cli, workspace
+from agentcage import cli, config, workspace
 from agentcage.cloak import (
     audit_workspace,
     cloak_env_content,
     redact_output,
     validate_env_var_name,
 )
+from agentcage.config import (
+    _parse_simple_toml,
+    init_project_config,
+    load_project_config,
+    parse_toml_text,
+)
 from agentcage.docker_runner import inspect_docker, run_in_docker_cage
 from agentcage.workspace import (
     apply_changes,
     compute_workspace_diff,
+    filter_workspace_diff,
     load_history,
+    matches_allow_write,
     prune_snapshots,
     resolve_pass_env,
+    show_snapshot,
     stage_workspace,
     undo_snapshot,
 )
@@ -412,6 +421,121 @@ class TestShadowWorkspaceAndUndo(unittest.TestCase):
         self.assertEqual(captured["cmd"][idx - 1], "-e")
         self.assertEqual(captured["env"].get("OPENAI_API_KEY"), fake_secret)
 
+    def test_config_toml_parser_fallback_init_and_validation(self):
+        sample_toml = """
+# project config
+image = "node:22-slim"  # inline comment
+allow_net = true
+memory = "1g"
+cpus = 2.0
+pids_limit = 64
+timeout = 300
+pass_env = [
+  "OPENAI_API_KEY", # comment inside array
+  "ANTHROPIC_API_KEY",
+]
+allow_write = ["src/**", "tests/"]
+extra_exclude = ["config/secrets.yaml", "*.p8"]
+"""
+        for parser_fn in (parse_toml_text, _parse_simple_toml):
+            parsed = parser_fn(sample_toml)
+            self.assertEqual(parsed["image"], "node:22-slim")
+            self.assertTrue(parsed["allow_net"])
+            self.assertEqual(parsed["cpus"], 2.0)
+            self.assertEqual(parsed["pids_limit"], 64)
+            self.assertEqual(parsed["pass_env"], ["OPENAI_API_KEY", "ANTHROPIC_API_KEY"])
+            self.assertEqual(parsed["allow_write"], ["src/**", "tests/"])
+            self.assertEqual(parsed["extra_exclude"], ["config/secrets.yaml", "*.p8"])
+
+        # init_project_config creates readable config and refuses overwrite unless force=True
+        cfg_path = init_project_config(self.host_dir, image="python:3.12-slim")
+        self.assertTrue(cfg_path.exists())
+        loaded = load_project_config(self.host_dir)
+        self.assertEqual(loaded.image, "python:3.12-slim")
+        self.assertFalse(loaded.allow_net)
+        with self.assertRaisesRegex(ValueError, "already exists"):
+            init_project_config(self.host_dir)
+
+        init_project_config(self.host_dir, image="node:22-slim", force=True)
+        self.assertEqual(load_project_config(self.host_dir).image, "node:22-slim")
+
+        # Unknown key rejected strictly (fail closed on typos)
+        cfg_path.write_text('allow_network = true\n', encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "Unknown key"):
+            load_project_config(self.host_dir)
+
+        # Invalid pass_env entry rejected
+        cfg_path.write_text('pass_env = ["OPENAI_API_KEY=bad"]\n', encoding="utf-8")
+        with self.assertRaises(ValueError):
+            load_project_config(self.host_dir)
+
+    def test_extra_exclude_applies_to_audit_and_staging(self):
+        (self.host_dir / "config").mkdir()
+        (self.host_dir / "config" / "secrets.yaml").write_text("token: hidden\n", encoding="utf-8")
+        (self.host_dir / ".agentcage.toml").write_text(
+            'extra_exclude = ["config/secrets.yaml", "*.p8"]\n', encoding="utf-8"
+        )
+        cfg = load_project_config(self.host_dir)
+        audit = audit_workspace(self.host_dir, extra_exclude=cfg.extra_exclude)
+        self.assertIn("config/secrets.yaml", audit["credential_files"])
+
+        self.shadow_dir, report, _ = stage_workspace(self.host_dir, extra_exclude=cfg.extra_exclude)
+        self.assertIn("config/secrets.yaml", report.excluded_secret_files)
+        self.assertFalse((self.shadow_dir / "config" / "secrets.yaml").exists())
+
+    def test_allow_write_scope_and_select_and_show_snapshot(self):
+        # Glob matching checks
+        self.assertTrue(matches_allow_write("src/app.py", ["src/**"]))
+        self.assertTrue(matches_allow_write("src/sub/mod.py", ["src/**/*.py"]))
+        self.assertTrue(matches_allow_write("src/app.py", ["src/**/*.py"]))
+        self.assertFalse(matches_allow_write("src/readme.md", ["src/**/*.py"]))
+        self.assertTrue(matches_allow_write("src/app.py", ["src"]))
+        self.assertFalse(matches_allow_write("src2/app.py", ["src"]))
+
+        # Prepare workspace with src/ files
+        (self.host_dir / "src").mkdir()
+        (self.host_dir / "src" / "a.py").write_text("a = 1\n", encoding="utf-8")
+        (self.host_dir / "src" / "b.py").write_text("b = 1\n", encoding="utf-8")
+
+        self.shadow_dir, report, baseline = stage_workspace(self.host_dir)
+        (self.shadow_dir / "src" / "a.py").write_text("a = 2\n", encoding="utf-8")
+        (self.shadow_dir / "src" / "b.py").write_text("b = 2\n", encoding="utf-8")
+        (self.shadow_dir / "app.py").write_text("print('out-of-scope')\n", encoding="utf-8")
+        (self.shadow_dir / "remove_me.txt").unlink()
+
+        diff = compute_workspace_diff(
+            self.host_dir, self.shadow_dir, report, baseline, allow_write=["src/**"]
+        )
+        self.assertEqual([c.rel_path for c in diff.modified], ["src/a.py", "src/b.py"])
+        self.assertIn("app.py", diff.blocked_scope_writes)
+        self.assertIn("remove_me.txt", diff.blocked_scope_writes)
+
+        # Interactive [s]elect: inspect diff on src/a.py then accept, skip src/b.py
+        answers = iter(["d", "y", "n"])
+        buf = io.StringIO()
+        with patch("builtins.input", side_effect=lambda _: next(answers)), redirect_stdout(buf):
+            filtered = cli._select_changes_interactively(diff)
+        self.assertEqual([c.rel_path for c in filtered.modified], ["src/a.py"])
+        self.assertIn("+a = 2", buf.getvalue())
+
+        manifest = apply_changes(self.host_dir, self.shadow_dir, filtered, "select-test")
+        self.assertEqual((self.host_dir / "src" / "a.py").read_text(encoding="utf-8"), "a = 2\n")
+        self.assertEqual((self.host_dir / "src" / "b.py").read_text(encoding="utf-8"), "b = 1\n")
+        self.assertEqual((self.host_dir / "app.py").read_text(encoding="utf-8"), "print('v1')\n")
+
+        # `show_snapshot` displays active diff accurately
+        shown = show_snapshot(self.host_dir, manifest["id"])
+        self.assertEqual(shown["status"], "applied")
+        self.assertEqual(len(shown["files"]), 1)
+        self.assertFalse(shown["files"][0]["drifted"])
+        self.assertTrue(any("+a = 2" in ln for ln in shown["files"][0]["diff_lines"]))
+
+        # Undo and confirm `show_snapshot` marks it undone cleanly
+        undo_snapshot(self.host_dir, manifest["id"])
+        shown_after = show_snapshot(self.host_dir, manifest["id"])
+        self.assertEqual(shown_after["status"], "undone")
+        self.assertEqual(shown_after["files"][0]["diff_lines"], [])
+
 
 class TestLiveDockerCage(unittest.TestCase):
     def setUp(self):
@@ -526,6 +650,52 @@ class TestLiveDockerCage(unittest.TestCase):
             self.assertIn("leaked=[REDACTED_BY_AGENTCAGE]", proc.stdout)
             self.assertNotIn(allowed_val, proc.stdout)
             self.assertIn("redacted 1 secret occurrence(s)", proc.stdout)
+
+    def test_live_docker_config_allow_write_select_and_show(self):
+        with tempfile.TemporaryDirectory(prefix="agentcage_v030_") as directory:
+            root = Path(directory)
+            (root / "src").mkdir()
+            (root / "src" / "a.py").write_text("v = 1\n", encoding="utf-8")
+            (root / "src" / "b.py").write_text("v = 1\n", encoding="utf-8")
+            (root / "outside.txt").write_text("keep\n", encoding="utf-8")
+            (root / "secrets.yaml").write_text("api_key: supersecret\n", encoding="utf-8")
+
+            # Run `agentcage init` then set allow_write and extra_exclude in .agentcage.toml
+            init_res = subprocess.run(
+                [sys.executable, "-m", "agentcage", "init", "--cwd", directory],
+                capture_output=True, encoding="utf-8", timeout=20,
+            )
+            self.assertEqual(init_res.returncode, 0, init_res.stderr)
+            cfg_text = (root / ".agentcage.toml").read_text(encoding="utf-8")
+            cfg_text = cfg_text.replace("allow_write = []", 'allow_write = ["src/**"]')
+            cfg_text = cfg_text.replace("extra_exclude = []", 'extra_exclude = ["secrets.yaml"]')
+            (root / ".agentcage.toml").write_text(cfg_text, encoding="utf-8")
+
+            # Container edits src/a.py, src/b.py, outside.txt and tries to read secrets.yaml
+            run_res = subprocess.run(
+                [
+                    sys.executable, "-m", "agentcage", "run", "--cwd", directory,
+                    "--shell", "--",
+                    "echo 'v = 2' > src/a.py; echo 'v = 2' > src/b.py; echo bad > outside.txt; test ! -f secrets.yaml",
+                ],
+                input="s\ny\nn\n", capture_output=True, encoding="utf-8", timeout=40,
+            )
+            self.assertEqual(run_res.returncode, 0, run_res.stderr)
+            self.assertIn("config: .agentcage.toml", run_res.stdout)
+            self.assertIn("outside.txt", run_res.stdout)
+            self.assertEqual((root / "src" / "a.py").read_text(encoding="utf-8"), "v = 2\n")
+            self.assertEqual((root / "src" / "b.py").read_text(encoding="utf-8"), "v = 1\n")
+            self.assertEqual((root / "outside.txt").read_text(encoding="utf-8"), "keep\n")
+
+            # Inspect snapshot via `agentcage show --json`
+            show_res = subprocess.run(
+                [sys.executable, "-m", "agentcage", "show", "--cwd", directory, "--json"],
+                capture_output=True, encoding="utf-8", timeout=20,
+            )
+            self.assertEqual(show_res.returncode, 0, show_res.stderr)
+            shown = json.loads(show_res.stdout)
+            self.assertEqual(shown["modified"], ["src/a.py"])
+            self.assertEqual(shown["status"], "applied")
 
 
 if __name__ == "__main__":

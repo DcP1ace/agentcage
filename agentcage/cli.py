@@ -3,7 +3,9 @@ cli.py — Command-line interface for agentcage.
 
 Commands:
   agentcage run [options] -- <command>   Run a command inside a cloaked Docker cage
+  agentcage init                         Create a project `.agentcage.toml` config file
   agentcage undo [snapshot_id]           Roll back the last approved caged run
+  agentcage show [snapshot_id]           Inspect files and unified diff of a snapshot
   agentcage history                      Show applied runs & rollback snapshots
   agentcage prune [--keep N | --all]     Clean up undone and older snapshots
   agentcage audit [dir]                  Scan a repo for exposed secrets & cage readiness
@@ -23,14 +25,18 @@ from pathlib import Path
 
 from agentcage import __version__
 from agentcage.cloak import audit_workspace, redact_output
+from agentcage.config import init_project_config, load_project_config
 from agentcage.docker_runner import inspect_docker, run_in_docker_cage
 from agentcage.workspace import (
+    FileChange,
     WorkspaceDiff,
     apply_changes,
     compute_workspace_diff,
+    filter_workspace_diff,
     load_history,
     prune_snapshots,
     resolve_pass_env,
+    show_snapshot,
     stage_workspace,
     undo_snapshot,
 )
@@ -65,6 +71,17 @@ class Style:
 S = Style()
 
 
+def _print_file_patch(rel_path: str, kind: str, diff_lines: list[str]) -> None:
+    print(f"\n{S.bold('--- ' + rel_path + ' (' + kind + ') ---')}")
+    for line in diff_lines:
+        if line.startswith("+") and not line.startswith("+++"):
+            print(S.green(line))
+        elif line.startswith("-") and not line.startswith("---"):
+            print(S.red(line))
+        else:
+            print(S.dim(line))
+
+
 def _print_diff_summary(diff: WorkspaceDiff, show_patch: bool = False) -> None:
     print(
         S.bold(
@@ -89,16 +106,46 @@ def _print_diff_summary(diff: WorkspaceDiff, show_patch: bool = False) -> None:
         for p in diff.blocked_secret_writes:
             print(f"    ! {p}")
 
+    if diff.blocked_scope_writes:
+        print(S.yellow(f"\n  [scope] Ignored {len(diff.blocked_scope_writes)} out-of-scope write(s) (outside --allow-write):"))
+        for p in diff.blocked_scope_writes:
+            print(f"    ! {p}")
+
     if show_patch:
         for ch in diff.all_changes:
-            print(f"\n{S.bold('--- ' + ch.rel_path + ' (' + ch.kind + ') ---')}")
-            for line in ch.diff_lines:
-                if line.startswith("+") and not line.startswith("+++"):
-                    print(S.green(line))
-                elif line.startswith("-") and not line.startswith("---"):
-                    print(S.red(line))
-                else:
-                    print(S.dim(line))
+            _print_file_patch(ch.rel_path, ch.kind, ch.diff_lines)
+
+
+def _select_changes_interactively(diff: WorkspaceDiff) -> WorkspaceDiff:
+    """Prompt file by file so the user can cherry-pick which changes to apply."""
+    changes: list[FileChange] = diff.all_changes
+    total = len(changes)
+    selected: set[str] = set()
+    sym_map = {"added": S.green("+"), "modified": S.yellow("~"), "deleted": S.red("-")}
+
+    print(S.bold(f"\nSelect files to apply ({total} file(s)):"))
+    for idx, ch in enumerate(changes, start=1):
+        sym = sym_map.get(ch.kind, "?")
+        while True:
+            try:
+                ans = input(
+                    f"  [{idx}/{total}] {sym} {ch.rel_path} — apply? [y]es / [N]o / [d]iff / [a]ll / [q]uit: "
+                ).strip().lower()
+            except EOFError:
+                ans = "q"
+            if ans in ("d", "diff"):
+                _print_file_patch(ch.rel_path, ch.kind, ch.diff_lines)
+                continue
+            if ans in ("a", "all"):
+                for rem in changes[idx - 1:]:
+                    selected.add(rem.rel_path)
+                return filter_workspace_diff(diff, selected)
+            if ans in ("q", "quit"):
+                return filter_workspace_diff(diff, selected)
+            if ans in ("y", "yes"):
+                selected.add(ch.rel_path)
+            break
+    return filter_workspace_diff(diff, selected)
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
@@ -128,7 +175,8 @@ def cmd_audit(args: argparse.Namespace) -> int:
     if args.fail_under is not None and not (0 <= args.fail_under <= 100):
         raise ValueError("--fail-under must be between 0 and 100")
 
-    report = audit_workspace(target)
+    cfg = load_project_config(target) if target.is_dir() else None
+    report = audit_workspace(target, extra_exclude=cfg.extra_exclude if cfg else None)
     docker_info = inspect_docker()
     report["docker_ready"] = docker_info["ok"]
 
@@ -188,6 +236,60 @@ def _format_bytes(num_bytes: int) -> str:
     if num_bytes < 1024 * 1024:
         return f"{num_bytes / 1024:.1f} KB"
     return f"{num_bytes / (1024 * 1024):.1f} MB"
+
+
+def cmd_init(args: argparse.Namespace) -> int:
+    root = Path(args.cwd).resolve()
+    if not root.is_dir():
+        print(S.red(f"Workspace directory not found: {root}"), file=sys.stderr)
+        return 1
+    image = args.image
+    if not image:
+        docker_info = inspect_docker()
+        image = docker_info.get("recommended_image") or "python:3.12-slim"
+    cfg_path = init_project_config(root, image=image, force=args.force)
+    print(S.green(f"Created {cfg_path}"))
+    print("Edit `.agentcage.toml` to customize defaults (`image`, `pass_env`, `allow_write`, `extra_exclude`).")
+    return 0
+
+
+def cmd_show(args: argparse.Namespace) -> int:
+    root = Path(args.cwd).resolve()
+    info = show_snapshot(root, snapshot_id=args.snapshot_id)
+    if args.json:
+        print(json.dumps(info, ensure_ascii=False, indent=2))
+        return 0
+
+    status = info["status"]
+    if status == "undone":
+        status_str = S.dim("[undone]")
+    elif status == "pending":
+        status_str = S.yellow("[pending recovery]")
+    else:
+        status_str = S.green("[active]")
+
+    print(S.bold(f"Snapshot {info['id']} ") + status_str)
+    if info["timestamp"]:
+        print(f"  Time:    {info['timestamp']}")
+    print(f"  Command: $ {info['command']}")
+    print(
+        f"  Changes: +{len(info['added'])} added, "
+        f"~{len(info['modified'])} modified, -{len(info['deleted'])} deleted"
+    )
+    for f in info["files"]:
+        sym = S.green("+") if f["kind"] == "added" else S.yellow("~") if f["kind"] == "modified" else S.red("-")
+        drift_tag = S.yellow(" [modified on host since snapshot]") if f["drifted"] else ""
+        print(f"    {sym} {f['rel_path']}{drift_tag}")
+
+    if status == "undone":
+        print(S.dim("\n(Snapshot has already been rolled back; patch omitted.)"))
+        return 0
+
+    if not args.no_diff:
+        for f in info["files"]:
+            if f["diff_lines"]:
+                _print_file_patch(f["rel_path"], f["kind"], f["diff_lines"])
+    return 0
 
 
 def cmd_prune(args: argparse.Namespace) -> int:
@@ -281,7 +383,18 @@ def cmd_run(args: argparse.Namespace) -> int:
     command = raw_cmd[0] if args.shell else raw_cmd
     cmd_str = raw_cmd[0] if args.shell else shlex.join(raw_cmd)
 
-    passed_env = resolve_pass_env(host_root, args.pass_env)
+    cfg = load_project_config(host_root)
+    image = args.image if args.image is not None else cfg.image
+    allow_net = cfg.allow_net if args.allow_net is None else bool(args.allow_net)
+    memory = args.memory if args.memory is not None else cfg.memory
+    cpus = args.cpus if args.cpus is not None else cfg.cpus
+    pids_limit = args.pids_limit if args.pids_limit is not None else cfg.pids_limit
+    timeout = args.timeout if args.timeout is not None else cfg.timeout
+    pass_env_names = list(cfg.pass_env) + list(args.pass_env)
+    allow_write = list(args.allow_write) if args.allow_write else list(cfg.allow_write)
+    extra_exclude = list(cfg.extra_exclude)
+
+    passed_env = resolve_pass_env(host_root, pass_env_names)
 
     docker_info = inspect_docker()
     if not docker_info["ok"]:
@@ -292,16 +405,20 @@ def cmd_run(args: argparse.Namespace) -> int:
     shadow_dir: Path | None = None
     try:
         shadow_dir, cloak_report, baseline_hashes = stage_workspace(
-            host_root, cloak_secrets=not args.no_cloak
+            host_root,
+            cloak_secrets=not args.no_cloak,
+            extra_exclude=extra_exclude,
         )
-        net_label = "allowed" if args.allow_net else "offline (--network none)"
+        net_label = "allowed" if allow_net else "offline (--network none)"
         env_label = f" | pass-env: {', '.join(passed_env.keys())}" if passed_env else ""
+        scope_label = f" | write-scope: {', '.join(allow_write)}" if allow_write else ""
+        cfg_label = " | config: .agentcage.toml" if cfg.source_path is not None else ""
         print(
             S.dim(
                 f"[agentcage] staged {len(baseline_hashes)} files | "
                 f"cloaked {len(cloak_report.cloaked_env_files)} .env | "
                 f"omitted {len(cloak_report.excluded_secret_files)} secret files | "
-                f"net: {net_label}{env_label}"
+                f"net: {net_label}{env_label}{scope_label}{cfg_label}"
             )
         )
 
@@ -332,12 +449,12 @@ def cmd_run(args: argparse.Namespace) -> int:
         result = run_in_docker_cage(
             shadow_dir=shadow_dir,
             command=command,
-            image=args.image,
-            allow_net=args.allow_net,
-            memory=args.memory,
-            cpus=args.cpus,
-            pids_limit=args.pids_limit,
-            timeout_sec=args.timeout,
+            image=image,
+            allow_net=allow_net,
+            memory=memory,
+            cpus=cpus,
+            pids_limit=pids_limit,
+            timeout_sec=timeout,
             pass_env=passed_env,
             on_stdout_line=_handle_out,
             on_stderr_line=_handle_err,
@@ -350,7 +467,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             sys.stderr.write("\n")
             sys.stderr.flush()
         if result.timed_out:
-            sys.stderr.write(f"agentcage: command timed out after {args.timeout}s and container was killed.\n")
+            sys.stderr.write(f"agentcage: command timed out after {timeout}s and container was killed.\n")
             sys.stderr.flush()
 
         total_redacts = stream_state["redacts"]
@@ -360,9 +477,16 @@ def cmd_run(args: argparse.Namespace) -> int:
         status_txt = S.green(f"exit 0 ({result.elapsed_ms} ms)") if result.ok else S.red(f"exit {result.exit_code} ({result.elapsed_ms} ms)")
         print(S.dim(f"[agentcage] container destroyed | image: {result.image} | {status_txt}"))
 
-        diff = compute_workspace_diff(host_root, shadow_dir, cloak_report, baseline_hashes)
+        diff = compute_workspace_diff(
+            host_root,
+            shadow_dir,
+            cloak_report,
+            baseline_hashes,
+            allow_write=allow_write,
+            extra_exclude=extra_exclude,
+        )
         if diff.is_empty:
-            if diff.blocked_symlinks or diff.blocked_secret_writes:
+            if diff.blocked_symlinks or diff.blocked_secret_writes or diff.blocked_scope_writes:
                 _print_diff_summary(diff, show_patch=False)
             print(S.dim("[agentcage] no workspace file changes."))
             return result.exit_code
@@ -379,12 +503,19 @@ def cmd_run(args: argparse.Namespace) -> int:
         else:
             while True:
                 try:
-                    choice = input("\nApply changes to real workspace? [y]es / [N]o / [d]iff: ").strip().lower()
+                    choice = input("\nApply changes to real workspace? [y]es / [N]o / [d]iff / [s]elect: ").strip().lower()
                 except EOFError:
                     choice = "n"
                 if choice in ("d", "diff"):
                     _print_diff_summary(diff, show_patch=True)
                     continue
+                if choice in ("s", "select"):
+                    diff = _select_changes_interactively(diff)
+                    if diff.is_empty:
+                        print(S.dim("[agentcage] no files selected. Real workspace untouched."))
+                        return result.exit_code
+                    approved = True
+                    break
                 approved = choice in ("y", "yes")
                 break
 
@@ -417,12 +548,14 @@ def build_parser() -> argparse.ArgumentParser:
     # run
     p_run = sub.add_parser("run", help="Run a command inside an isolated shadow Docker cage")
     p_run.add_argument("--cwd", default=".", help="Workspace directory to stage (default: current directory)")
-    p_run.add_argument("--image", default=None, help="Docker image (default: auto-detect or python:3.12-slim)")
-    p_run.add_argument("--allow-net", action="store_true", help="Allow container network access (default: offline)")
-    p_run.add_argument("--memory", default="512m", help="Container memory limit (default: 512m)")
-    p_run.add_argument("--cpus", default="1.5", help="Container CPU limit (default: 1.5)")
-    p_run.add_argument("--pids-limit", type=int, default=128, help="Max container processes (default: 128)")
-    p_run.add_argument("--timeout", type=int, default=120, help="Hard timeout in seconds (default: 120)")
+    p_run.add_argument("--image", default=None, help="Docker image (overrides .agentcage.toml)")
+    net_grp = p_run.add_mutually_exclusive_group()
+    net_grp.add_argument("--allow-net", dest="allow_net", action="store_true", default=None, help="Allow container network access (default: offline)")
+    net_grp.add_argument("--offline", dest="allow_net", action="store_false", help="Force offline mode (--network none), overriding .agentcage.toml")
+    p_run.add_argument("--memory", default=None, help="Container memory limit (default: 512m)")
+    p_run.add_argument("--cpus", default=None, help="Container CPU limit (default: 1.5)")
+    p_run.add_argument("--pids-limit", type=int, default=None, help="Max container processes (default: 128)")
+    p_run.add_argument("--timeout", type=int, default=None, help="Hard timeout in seconds (default: 120)")
     p_run.add_argument("--no-cloak", action="store_true", help="Disable automatic .env and secret file cloaking")
     p_run.add_argument(
         "--pass-env",
@@ -431,6 +564,13 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="VAR",
         help="Allowlist an env var name (from host env or .env) into the cage; still redacted from output",
     )
+    p_run.add_argument(
+        "--allow-write",
+        action="append",
+        default=[],
+        metavar="GLOB",
+        help="Restrict writeback to matching paths/globs (e.g. 'src/**', 'tests/'); repeatable",
+    )
     p_run.add_argument("--shell", action="store_true", help="Run one shell expression after -- using sh -c")
     p_run.add_argument("--show-diff", action="store_true", help="Print full unified diff before prompting")
     p_run.add_argument("-y", "--yes", action="store_true", help="Auto-apply changes without interactive prompt")
@@ -438,12 +578,27 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("command", nargs=argparse.REMAINDER, help="Command to run inside the cage (prefix with --)")
     p_run.set_defaults(func=cmd_run)
 
+    # init
+    p_init = sub.add_parser("init", help="Create a `.agentcage.toml` project config in the workspace")
+    p_init.add_argument("--cwd", default=".", help="Workspace directory (default: current directory)")
+    p_init.add_argument("--image", default=None, help="Default Docker image to write into .agentcage.toml")
+    p_init.add_argument("--force", action="store_true", help="Overwrite an existing .agentcage.toml")
+    p_init.set_defaults(func=cmd_init)
+
     # undo
     p_undo = sub.add_parser("undo", help="Roll back the last applied run (or a specific snapshot ID)")
     p_undo.add_argument("snapshot_id", nargs="?", default=None, help="Optional snapshot ID from `agentcage history`")
     p_undo.add_argument("--cwd", default=".", help="Workspace directory (default: current directory)")
     p_undo.add_argument("--json", action="store_true", help="Output JSON")
     p_undo.set_defaults(func=cmd_undo)
+
+    # show
+    p_show = sub.add_parser("show", help="Inspect files and unified diff of a recorded snapshot")
+    p_show.add_argument("snapshot_id", nargs="?", default=None, help="Snapshot ID from `agentcage history` (default: latest)")
+    p_show.add_argument("--cwd", default=".", help="Workspace directory (default: current directory)")
+    p_show.add_argument("--no-diff", action="store_true", help="Show summary and file list without unified patch")
+    p_show.add_argument("--json", action="store_true", help="Output JSON")
+    p_show.set_defaults(func=cmd_show)
 
     # history
     p_hist = sub.add_parser("history", help="List applied caged runs and rollback checkpoints")

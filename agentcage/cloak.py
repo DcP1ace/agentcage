@@ -16,6 +16,7 @@ from __future__ import annotations
 import fnmatch
 import os
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -106,14 +107,30 @@ def is_env_secret_file(filename: str) -> bool:
     return low == ".env" or low.startswith(".env.")
 
 
-def is_excluded_secret_file(rel_posix: str) -> bool:
+def is_excluded_secret_file(rel_posix: str, extra_globs: Sequence[str] | None = None) -> bool:
     name = Path(rel_posix).name.lower()
     if name in SAFE_ENV_TEMPLATES:
         return False
     parts = [p.lower() for p in Path(rel_posix).parts]
     if ".ssh" in parts or ".aws" in parts or ".gnupg" in parts:
         return True
-    return any(fnmatch.fnmatch(name, pat) for pat in EXCLUDED_SECRET_GLOBS)
+    if any(fnmatch.fnmatch(name, pat) for pat in EXCLUDED_SECRET_GLOBS):
+        return True
+    if extra_globs:
+        rel_low = rel_posix.lower()
+        for raw_pat in extra_globs:
+            pat = raw_pat.strip().replace("\\", "/")
+            while pat.startswith("./"):
+                pat = pat[2:]
+            pat = pat.lstrip("/").lower()
+            if not pat:
+                continue
+            if "/" in pat:
+                if fnmatch.fnmatch(rel_low, pat):
+                    return True
+            elif fnmatch.fnmatch(name, pat) or fnmatch.fnmatch(rel_low, pat):
+                return True
+    return False
 
 
 def validate_env_var_name(name: str) -> str:
@@ -263,7 +280,7 @@ def _is_covered_by_gitignore(rel_posix: str, rules: list[str]) -> bool:
     return False
 
 
-def audit_workspace(root: Path) -> dict:
+def audit_workspace(root: Path, extra_exclude: Sequence[str] | None = None) -> dict:
     """
     Audit a directory for secrets an uncaged AI CLI could read or leak.
     Returns a structured report with a 0-100 readiness score.
@@ -290,7 +307,7 @@ def audit_workspace(root: Path) -> dict:
                     unignored_secrets.append(rel)
                 continue
 
-            if is_excluded_secret_file(rel):
+            if is_excluded_secret_file(rel, extra_globs=extra_exclude):
                 excluded_keys.append(rel)
                 if not _is_covered_by_gitignore(rel, gitignore_rules):
                     unignored_secrets.append(rel)

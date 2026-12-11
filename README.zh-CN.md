@@ -90,21 +90,45 @@ agentcage run --dry-run --show-diff --shell -- "echo hello > demo.txt"
 
 # 放行网络并仅透传 1 个白名单模型 Key（其余 .env 密钥与私钥仍 100% 隐身）
 agentcage run --allow-net --pass-env ANTHROPIC_API_KEY -- claude -p "fix tests"
+
+# 限定只允许写回 src/ 与 tests/ 目录（其余路径改动自动拦截）
+agentcage run --allow-write "src/**" --allow-write "tests/**" -- python3 refactor.py
 ```
+
+审批提示 `[y]es / [N]o / [d]iff / [s]elect` 中输入 `s` 可逐文件挑选需要应用的改动。
 
 `--` 后的参数按原样传入容器。重定向、管道或组合命令使用 `--shell`，后面传入一条 shell 表达式。`--pass-env VAR` 优先读宿主机环境变量（其次读 `.env`），通过 `-e VAR` 注入且不将明文写入命令行参数，终端打印时仍自动脱敏。`--show-diff` 展示完整文本差异，二进制文件显示大小变化。
 
 `.env` 的单行值和带引号的多行值会被替换为占位符。遇到无法解析的文件时，整个文件会从影子目录排除。
 
-### 4. 查看快照历史、一键撤回与清理快照
+### 4. 项目配置（`.agentcage.toml`）与 `pre-commit`
+
+生成项目级默认配置（镜像、`pass_env`、`allow_write`、`extra_exclude`），日常运行无需反复敲参数：
+
+```bash
+agentcage init
+```
+
+也可以直接接入 `.pre-commit-config.yaml`，每次提交前自动防密钥泄漏：
+
+```yaml
+repos:
+  - repo: https://github.com/DcP1ace/agentcage
+    rev: v0.3.0
+    hooks:
+      - id: agentcage-audit
+```
+
+### 5. 查看快照详情（`show`）、历史、一键撤回与清理
 
 ```bash
 agentcage history
+agentcage show
 agentcage undo
 agentcage prune --keep 10
 ```
 
-写回前会检查工作区冲突、自动生成 `.agentcage/.gitignore`（防误提交快照）并登记恢复快照。写回中断后可以使用 `agentcage undo` 恢复；`agentcage prune` 会清理旧快照和已撤销快照，但永远保留待恢复的 `pending` 快照。
+写回前会检查工作区冲突、自动生成 `.agentcage/.gitignore`（防误提交快照）并登记恢复快照。撤销前可用 `agentcage show` 查看具体改动 Diff；`agentcage prune` 会清理旧快照和已撤销快照，但永远保留待恢复的 `pending` 快照。
 
 ---
 
@@ -112,11 +136,13 @@ agentcage prune --keep 10
 
 | 命令 | 说明 |
 | :--- | :--- |
-| `agentcage run [参数] -- <命令>` | 在影子目录 + Docker 沙盒里运行命令，实时流式脱敏输出并由你审批 Diff（支持 `--pass-env VAR`） |
+| `agentcage run [参数] -- <命令>` | 在影子目录 + Docker 沙盒里运行命令，实时流式脱敏输出，支持 `--pass-env`、`--allow-write` 与 `[y/N/d/s]` 审批 |
+| `agentcage init` | 在当前目录生成 `.agentcage.toml` 项目默认配置 |
+| `agentcage show [快照ID]` | 查看最近一次（或指定）快照的改动文件与完整 Diff |
 | `agentcage undo [快照ID]` | 一键回滚最近一次（或指定）已应用的改动，恢复旧文件并删除新增文件 |
 | `agentcage history` | 列出所有已应用的运行记录与快照 ID |
 | `agentcage prune [--keep N \| --all]` | 清理已撤销和较旧的快照以释放空间（永远保留待恢复的 `pending` 快照） |
-| `agentcage audit [目录]` | 扫描未忽略的 `.env`、私钥与硬编码密钥（支持 `--strict` / `--fail-under` 接入 CI） |
+| `agentcage audit [目录]` | 扫描未忽略的 `.env`、私钥与硬编码密钥（支持 `--strict` / `--fail-under` / `pre-commit`） |
 | `agentcage doctor` | 检查 Docker 引擎状态与可用沙盒镜像 |
 
 ---

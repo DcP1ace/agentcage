@@ -1,6 +1,7 @@
 # agentcage
 
 [![CI](https://github.com/DcP1ace/agentcage/actions/workflows/ci.yml/badge.svg)](https://github.com/DcP1ace/agentcage/actions/workflows/ci.yml)
+[![PyPI](https://img.shields.io/pypi/v/agentcage-cli.svg)](https://pypi.org/project/agentcage-cli/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-black.svg)](https://github.com/DcP1ace/agentcage/blob/main/LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://github.com/DcP1ace/agentcage/blob/main/pyproject.toml)
 

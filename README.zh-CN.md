@@ -1,5 +1,10 @@
 # agentcage
 
+[![CI](https://github.com/DcP1ace/agentcage/actions/workflows/ci.yml/badge.svg)](https://github.com/DcP1ace/agentcage/actions/workflows/ci.yml)
+[![PyPI](https://img.shields.io/pypi/v/agentcage-cli.svg)](https://pypi.org/project/agentcage-cli/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-black.svg)](LICENSE)
+[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](pyproject.toml)
+
 **用一条命令把任意 AI 编程工具或陌生脚本关进 Docker 沙盒——自动 `.env` 密钥隐身、人工 Diff 审批、随时一键 `agentcage undo` 撤回。**
 
 纯 Python 标准库实现，零第三方依赖，跨平台支持 **Windows / macOS / Linux**。

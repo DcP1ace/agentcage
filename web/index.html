@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AgentCage · AI 编程命令的 Docker 沙盒</title>
+<meta name="description" content="在临时副本里运行 AI 编程命令，查看文件差异，再决定写回哪些改动。">
+<link rel="stylesheet" href="site.css">
+<script defer src="site.js"></script>
+</head>
+<body>
+<header class="row frame">
+  <a class="brand" href="#top" aria-label="AgentCage 首页"><svg viewBox="0 0 36 36" fill="none" stroke="currentColor" stroke-width="3.4" stroke-linejoin="round" aria-hidden="true"><path d="M18 2 33 10.5V26L18 34 3 26V10.5Z M3 10.5 18 19 33 10.5M18 19V34"/><path d="M10 14.5V22L18 26.5 26 22V14.5M10 14.5 18 10 26 14.5"/></svg>AgentCage</a>
+  <nav><a href="#demo">工作原理</a><a href="#start">快速开始</a><a href="https://github.com/DcP1ace/agentcage/blob/main/README.zh-CN.md">中文文档 ↗</a></nav>
+  <a class="repo" href="https://github.com/DcP1ace/agentcage">GitHub <span>↗</span></a>
+</header>
+<main id="top">
+  <div class="hero frame">
+    <div class="intro">
+      <div class="eyebrow"><i></i>AGENTCAGE CLI <span>/</span> V0.3.0</div>
+      <h1>让 AI 改代码，<br><em>写回由你决定。</em></h1>
+      <p>让编程助手在 Docker 里的项目副本上工作。查看每个文件的改动，挑选要保留的部分，再同步回本地。</p>
+      <div class="actions"><a href="#start" class="primary">快速开始 <span>→</span></a><a href="#demo" class="secondary"><svg width="18" height="18" viewBox="0 0 20 20" aria-hidden="true"><path d="M5 3 16 10 5 17Z" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" fill="none"/></svg>查看演示</a></div>
+      <div class="install"><span aria-hidden="true">$</span><code>pip install agentcage-cli</code><button class="copy" aria-label="复制安装命令" title="复制命令"></button></div>
+    </div>
+    <div class="drawing" role="img" aria-label="分层沙盒示意图，橙色立方体在隔离的项目副本中运行，上下两层代表真实项目和审批环节。">
+      <svg id="cage" viewBox="0 0 600 550" aria-hidden="true">
+       <defs>
+        <linearGradient id="steel" x2="1" y2="1"><stop stop-color="#f8fafc"/><stop offset=".52" stop-color="#e6e8ed"/><stop offset=".53" stop-color="#d0d4dc"/><stop offset="1" stop-color="#fefefe"/></linearGradient>
+        <linearGradient id="amber" x2=".3" y2="1"><stop stop-color="#ffb452"/><stop offset="1" stop-color="#ff5d16"/></linearGradient>
+        <linearGradient id="hot" x2=".3" y2="1"><stop stop-color="#ff6a1e"/><stop offset="1" stop-color="#e53b02"/></linearGradient>
+        <pattern id="dots" width="5" height="5" patternUnits="userSpaceOnUse"><circle cx="2.5" cy="2.5" r=".85" fill="#636a78"/></pattern>
+        <filter id="blur" x="-55%" y="-55%" width="210%" height="210%"><feGaussianBlur stdDeviation="23"/></filter>
+        <g id="plate" stroke="#454953" stroke-width="1.35" stroke-linejoin="round">
+          <path d="M82 0V19L300 133 518 19V0" fill="#b2b6bf"/>
+          <path d="M82 0V19L300 133V114Z" fill="#dde0e6"/>
+          <path d="M82 0 300 -114 518 0 300 114Z" fill="url(#steel)"/>
+          <path d="M103 0 300 -103 497 0 300 103Z" fill="#f0f1f3"/>
+          <path d="M117 0 300 -95 483 0 300 95Z" fill="url(#dots)" stroke="#a1a7b1"/>
+          <path d="M300 115v17M82 8l218 114L518 8" fill="none"/>
+          <g fill="#282c36" stroke="none"><path d="M107 19l53 28v6l-53-28zM423 56l61-32v7l-61 32z"/><path fill="#ff6025" d="M176 54l15 8v7l-15-8zM197 65l15 8v7l-15-8z"/></g>
+        </g>
+       </defs>
+       <g stroke="#b3b5b9" stroke-dasharray="4 5" fill="none"><path d="M30 334 554 61M570 334 46 61M300 20V528M82 135V396M518 135V396M42 317 398 504M558 317 202 504"/></g>
+       <path d="M80 408 300 305 520 408 300 527Z" fill="#283347" opacity=".25" filter="url(#blur)"/>
+       <use href="#plate" y="374"/>
+       <g stroke="#262c37" stroke-width="1.45" fill="none">
+         <path d="M117 354V179L300 84 483 179V354M117 354 300 259 483 354" stroke-dasharray="5 4"/>
+         <path d="M117 354 300 449 483 354 300 259Z" fill="#fff" fill-opacity=".46"/>
+       </g>
+       <ellipse cx="300" cy="350" rx="113" ry="30" fill="#ff5a0c" opacity=".39" filter="url(#blur)"/>
+       <g class="core" stroke="#91340b" stroke-width="1">
+         <path d="M300 151 410 208 300 265 190 208Z" fill="url(#amber)"/>
+         <path d="M190 208 300 265V380L190 323Z" fill="#ff7027"/>
+         <path d="M300 265 410 208V323L300 380Z" fill="url(#hot)"/>
+         <path d="M190 208 300 265 410 208M300 265V380" stroke="#ffcf88" fill="none" stroke-width="2"/>
+         <path d="M218 262l21 31-21 8M245 315l26 13" fill="none" stroke="white" stroke-width="6"/>
+         <g id="vents" stroke="#c43908" stroke-width="2.6"/>
+       </g>
+       <g stroke="#303643" fill="none"><g id="ribs" opacity=".63"/><path d="M117 354 300 449 483 354M300 449V276M117 354V178L300 273 483 178V354" stroke-width="2"/></g>
+       <use href="#plate" y="138"/>
+       <path d="M175 138 300 74 425 138 300 202Z" stroke="#494f59" fill="#f8f8f7"/>
+       <g transform="matrix(1 .52 -1 .52 300 139)" stroke="#343946" fill="none" stroke-width="4"><rect x="-28" y="-28" width="56" height="56" rx="5"/><rect x="-16" y="-16" width="32" height="32" rx="2" fill="#ff661c" stroke="none"/></g>
+       <g stroke="#51535a" fill="none"><path d="M145 147 72 109H15M400 277 511 220H584M182 417 94 462H15"/></g>
+       <g fill="#ff5e17"><circle cx="145" cy="147" r="4"/><circle cx="400" cy="277" r="4"/><circle cx="182" cy="417" r="4"/></g>
+       <g fill="#3c414b" font-family="monospace" font-size="12" letter-spacing="1"><text x="15" y="98">01 / COPY</text><text x="585" y="209" text-anchor="end">02 / SANDBOX</text><text x="15" y="484">03 / REVIEW</text></g>
+      </svg>
+    </div>
+  </div>
+  <section id="demo" class="frame section">
+    <div class="eyebrow"><i></i>01 / WORKFLOW</div>
+    <h2>一次改动，三个步骤</h2>
+    <div class="walk">
+      <div class="steps" aria-label="演示步骤">
+        <button aria-pressed="true" data-step="0"><b>01</b><span>准备项目副本<small>在临时目录中替换 .env 里的敏感值，排除私钥文件。</small></span></button>
+        <button aria-pressed="false" data-step="1"><b>02</b><span>在沙盒里运行<small>Docker 默认断网。命令只修改项目副本，你可以先看差异。</small></span></button>
+        <button aria-pressed="false" data-step="2"><b>03</b><span>审阅与撤回<small>批准、丢弃或逐个挑选文件。写回前自动创建快照，支持撤回。</small></span></button>
+      </div>
+      <div class="terminal">
+        <div class="titlebar"><span>● ● ●</span> agentcage <small>交互示例</small></div>
+        <pre id="demoLog" aria-live="polite"></pre>
+        <div class="demo-actions"><button id="next">下一步 →</button><button id="reject" hidden>放弃改动</button></div>
+      </div>
+    </div>
+  </section>
+  <section id="start" class="frame section">
+    <div class="eyebrow"><i></i>02 / QUICK START</div>
+    <h2>在本地试一次</h2>
+    <p>准备 Python 3.10+，启动 Docker Desktop 或 Docker Engine，然后在测试项目的终端里逐条运行。</p>
+    <div class="command"><b>安装 CLI</b><code>pip install agentcage-cli</code><button class="copy" aria-label="复制安装命令"></button></div>
+    <div class="command"><b>检查环境</b><code>agentcage doctor</code><button class="copy" aria-label="复制环境检查命令"></button></div>
+    <div class="command"><b>只预览差异</b><code>agentcage run --dry-run --show-diff --shell -- "echo hello &gt; demo.txt"</code><button class="copy" aria-label="复制预览命令"></button></div>
+    <p>最后一条命令会在副本里写入 demo.txt，原始工作目录保持不变。请在写回前审阅差异，并单独备份重要文件。</p>
+    <output id="notice" role="status"></output>
+  </section>
+</main>
+<footer class="frame row"><strong>AgentCage</strong><span>MIT License</span><a href="https://github.com/DcP1ace/agentcage/blob/main/docs/getting-started.zh-CN.md">阅读入门指南 ↗</a></footer>
+</body>
+</html>

@@ -160,3 +160,16 @@ python -m unittest discover -s tests -v
 ## License
 
 MIT License — 详见 [LICENSE](LICENSE)。
+
+## V2.1 本地审批控制台
+
+在项目目录中安装当前分支后，运行以下任一命令。第一条查看当前目录的历史，第二条在 Docker 中运行示例并打开待审阅文件。
+
+```sh
+python -m agentcage dashboard
+python -m agentcage run --review-ui --shell -- "echo hello > demo.txt"
+```
+
+选择文件可并排或统一查看差异。勾选要保留的文件，确认后只写回所选项，其余改动丢弃。进入「快照管理」检查已保存的差异。撤回会恢复原文件并移除该次新增的文件。若检测到后续编辑，请先处理冲突。
+
+控制台只监听本机回环地址，不提供远程命令执行。浏览器打开失败时，终端会显示本次会话的私有地址，请勿转发。可加 `--no-browser` 手动打开。完成后点「结束会话」或按 Ctrl+C，关闭浏览器标签不会立即结束进程。30 分钟无操作自动退出，未批准的改动丢弃。审批模式与自动批准、仅预览模式互斥。

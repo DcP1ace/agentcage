@@ -11,7 +11,7 @@
 <body>
 <header class="row frame">
   <a class="brand" href="#top" aria-label="AgentCage 首页"><svg viewBox="0 0 36 36" fill="none" stroke="currentColor" stroke-width="3.4" stroke-linejoin="round" aria-hidden="true"><path d="M18 2 33 10.5V26L18 34 3 26V10.5Z M3 10.5 18 19 33 10.5M18 19V34"/><path d="M10 14.5V22L18 26.5 26 22V14.5M10 14.5 18 10 26 14.5"/></svg>AgentCage</a>
-  <nav><a href="#demo">工作原理</a><a href="#start">快速开始</a><a href="https://github.com/DcP1ace/agentcage/blob/main/README.zh-CN.md">中文文档 ↗</a></nav>
+  <nav><a href="#desk">审批控制台</a><a href="#demo">工作原理</a><a href="#start">快速开始</a><a href="https://github.com/DcP1ace/agentcage/blob/main/README.zh-CN.md">中文文档 ↗</a></nav>
   <a class="repo" href="https://github.com/DcP1ace/agentcage">GitHub <span>↗</span></a>
 </header>
 <main id="top">
@@ -92,6 +92,14 @@
     <div class="command"><b>只预览差异</b><code>agentcage run --dry-run --show-diff --shell -- "echo hello &gt; demo.txt"</code><button class="copy" aria-label="复制预览命令"></button></div>
     <p>最后一条命令会在副本里写入 demo.txt，原始工作目录保持不变。请在写回前审阅差异，并单独备份重要文件。</p>
     <output id="notice" role="status"></output>
+  </section>
+  <section id="desk" class="frame section">
+    <div class="eyebrow"><i></i>03 / LOCAL DASHBOARD</div>
+    <h2>逐个文件审阅，再决定写回</h2>
+    <p>使用 V2.1 分支的本地版本，在项目目录打开控制台。可以并排查看差异，确认选中的文件，或在快照管理中撤回一次写回。</p>
+    <div class="command"><b>快照管理</b><code>python -m agentcage dashboard</code><button class="copy" aria-label="复制快照管理命令"></button></div>
+    <div class="command"><b>审阅示例</b><code>python -m agentcage run --review-ui --shell -- "echo hello &gt; demo.txt"</code><button class="copy" aria-label="复制审阅示例"></button></div>
+    <p>示例会在副本中创建或修改 demo.txt。批准后将写回真实项目，请先在测试目录体验。</p>
   </section>
 </main>
 <footer class="frame row"><strong>AgentCage</strong><span>MIT License</span><a href="https://github.com/DcP1ace/agentcage/blob/main/docs/getting-started.zh-CN.md">阅读入门指南 ↗</a></footer>

@@ -215,3 +215,12 @@ python -m unittest discover -s tests -v
 ## License
 
 MIT License — see [LICENSE](https://github.com/DcP1ace/agentcage/blob/main/LICENSE).
+
+### V2.1 local review dashboard
+
+Run `python -m agentcage dashboard` in the workspace for snapshots, or use
+`python -m agentcage run --review-ui -- python3 refactor.py` for file-by-file
+review after a successful sandbox run. Select files before approving. Unselected
+changes are discarded. Review the snapshot before undoing a write, which also
+removes newly added files. The loopback-only session expires after 30 idle
+minutes. Keep its link private. End the session with the UI or Ctrl+C.

@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>AgentCage V2.1 · 审批控制台</title>
+<link rel="stylesheet" href="desk.css"><script src="desk.js" defer></script>
+</head>
+<body>
+<header><div class="wrap bar">
+<div class="brand"><svg viewBox="0 0 36 36" fill="none" stroke="currentColor" stroke-width="3.4" stroke-linejoin="round" aria-hidden="true"><path d="M18 2 33 10.5V26L18 34 3 26V10.5Z M3 10.5 18 19 33 10.5M18 19V34"/><path d="M10 14.5V22L18 26.5 26 22V14.5M10 14.5 18 10 26 14.5"/></svg>AgentCage</div>
+<nav><button id="review" aria-pressed="true">变更审阅</button><button id="history">快照管理</button></nav>
+<span id="connection">本地控制台</span><button id="close">结束会话</button>
+</div></header>
+<main class="wrap">
+ <div class="heading"><div><div class="eyebrow">WORKSPACE　/　<span id="project"></span></div>
+ <h1 id="title">待审阅的改动</h1></div><button id="refresh">刷新</button></div>
+ <p id="status" role="status"></p>
+ <section id="snapshots" hidden><label>查看快照<select id="snapshot"></select></label><span id="badge"></span></section>
+ <section class="workspace" id="desk" hidden>
+  <div class="command"><b>$</b><code id="command"></code><span id="scope"></span></div>
+  <div class="body">
+   <aside><div class="row"><strong>文件变更 <span id="count"></span></strong><button id="all">全选</button></div>
+    <div id="files"></div>
+   </aside>
+   <section class="viewer">
+    <div class="row"><b id="path"></b><div class="switch"><button id="split">并排</button><button id="single">统一</button></div></div>
+    <div id="patch" tabindex="0" aria-label="文件差异"></div>
+   </section>
+  </div>
+  <div class="bottom"><div><strong id="summary"></strong><p id="tip"></p></div>
+  <div class="actions"><button id="discard">全部放弃</button><button id="approve" class="primary">批准所选</button><button id="restore" class="primary" hidden>撤回此快照</button></div></div>
+ </section>
+ <section id="empty" hidden><h2 id="emptyTitle"></h2><p id="emptyBody"></p><button id="other"></button></section>
+ <footer><span>AGENTCAGE　/　V2.1</span><span id="mode">只连接本机 · 关闭会话后停止服务</span></footer>
+</main>
+<dialog id="confirm"><form method="dialog"><h2 id="question"></h2><p id="detail"></p><div class="actions"><button value="cancel" autofocus>取消</button><button class="primary" value="yes">确认</button></div></form></dialog>
+</body></html>

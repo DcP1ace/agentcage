@@ -43,3 +43,6 @@ version = {attr = "agentcage.__version__"}
 
 [tool.setuptools.packages.find]
 include = ["agentcage*"]
+
+[tool.setuptools.package-data]
+agentcage = ["dashboard_assets/*.html", "dashboard_assets/*.css", "dashboard_assets/*.js"]

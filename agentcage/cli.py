@@ -395,6 +395,8 @@ def cmd_undo(args: argparse.Namespace) -> int:
 
 
 def cmd_run(args: argparse.Namespace) -> int:
+    if getattr(args, "review_ui", False) and (args.yes or args.dry_run):
+        raise ValueError("--review-ui cannot be combined with --yes or --dry-run")
     host_root = Path(args.cwd).resolve()
     if not host_root.is_dir():
         print(S.red(f"Workspace directory not found: {host_root}"), file=sys.stderr)
@@ -541,6 +543,14 @@ def cmd_run(args: argparse.Namespace) -> int:
             print(S.yellow("\n[agentcage] --dry-run enabled: real workspace left untouched."))
             return result.exit_code
 
+        if getattr(args, "review_ui", False):
+            if not result.ok:
+                print("Review skipped because the command failed.", file=sys.stderr)
+                return result.exit_code or 1
+            from .dashboard import Desk, serve
+            serve(Desk(host_root, shadow_dir, diff, cmd_str, redaction_secrets), not args.no_browser)
+            return result.exit_code
+
         approved = False
         if args.yes:
             approved = True
@@ -620,6 +630,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="Restrict writeback to matching paths/globs (e.g. 'src/**', 'tests/'); repeatable",
     )
     p_run.add_argument("--shell", action="store_true", help="Run one shell expression after -- using sh -c")
+    p_run.add_argument("--review-ui", action="store_true", help="Review this run in the loopback dashboard")
+    p_run.add_argument("--no-browser", action="store_true", help="Print a private local URL for --review-ui")
     p_run.add_argument("--show-diff", action="store_true", help="Print full unified diff before prompting")
     p_run.add_argument("-y", "--yes", action="store_true", help="Auto-apply changes after a successful run")
     p_run.add_argument("--dry-run", action="store_true", help="Preview changes without modifying host files")
@@ -669,6 +681,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_audit.add_argument("--fail-under", type=int, default=None, metavar="SCORE", help="Exit non-zero if safety score < SCORE (0-100)")
     p_audit.add_argument("--json", action="store_true", help="Output JSON")
     p_audit.set_defaults(func=cmd_audit)
+
+    from .dashboard import dashboard_command
+    desk = sub.add_parser("dashboard", help="Inspect and restore local snapshots")
+    desk.add_argument("--cwd", default=".")
+    desk.add_argument("--no-browser", action="store_true")
+    desk.set_defaults(func=dashboard_command)
 
     # doctor
     p_doc = sub.add_parser("doctor", help="Check Docker daemon and available sandbox images")
